@@ -19,10 +19,10 @@
     "malformed-response"
   ],
   "type": "module",
-  "description": "Two layers on two seams, both for failures dsh-llm-retry will not touch. llm/stream salvage: when a sampled tool-arguments buffer is broken JSON and the adapter raises MALFORMED_RESPONSE, repair it (glued values -> keep the first complete JSON value; unterminated tail -> append quote/closers) and emit the missing block-end so the call survives without a retry. agent/request-error retry: backoff-retry MALFORMED_RESPONSE (code, default 4) and concurrency/overload wording (text, default 5) as the fallback. Leaves rate-limit/5xx budgets to dsh-llm-retry.",
+  "description": "Two layers on two seams, both for failures dsh-llm-retry will not touch. llm/stream salvage: when a sampled tool-arguments buffer is broken JSON and the adapter raises MALFORMED_RESPONSE, repair it (glued values -> keep the first complete JSON value; unterminated tail -> append quote/closers) and emit the missing block-end so the call survives without a retry (census: 207 of 220 real bad buffers repaired). agent/request-error retry: backoff-retry MALFORMED_RESPONSE (code, default 4) and concurrency/overload wording (text, default 5) as the fallback; measured retry healing rate for that code is 0/41. Leaves rate-limit/5xx budgets to dsh-llm-retry.",
   "meta": {
     "title": "就地修补 + 兜底重试（坏采样与瞬态错误）",
-    "description": "两层：就地修补 + 兜底重试。修补层挂在 llm/stream 上 —— 采样把工具参数写成坏 JSON 时（适配器抛 MALFORMED_RESPONSE），能修就直接补 block-end 把这次工具调用救活，不重试不等待（全量普查 207/207 个坏缓冲落进两条规则：粘连取第一个完整值、未闭合补引号补括号，且都必须过该工具 schema；修不好原样放行）。重试层挂在 agent/request-error 上作后备：按码接 MALFORMED_RESPONSE（补 4 次约 45s，实测重试治愈率 0/40，所以是后备不是主力）、按文本接并发/过载措辞（补 5 次）。不碰 rate limit/5xx/timeout 的既有预算。配 decisionFile 可把每次决策落成 NDJSON 台账（修补成功写 outcome:\"salvaged\"）。"
+    "description": "两层：就地修补 + 兜底重试。修补层挂在 llm/stream 上 —— 采样把工具参数写成坏 JSON 时（适配器抛 MALFORMED_RESPONSE），能修就直接补 block-end 把这次工具调用救活，不重试不等待（全量普查 220 个坏缓冲里 207 个落进两条规则：粘连取第一个完整值、未闭合补引号补括号，且都必须过该工具 schema；剩下 13 个 XML 形态按边界原样放行）。重试层挂在 agent/request-error 上作后备：按码接 MALFORMED_RESPONSE（补 4 次，合计 36–54s 含抖动，实测重试治愈率 0/41，所以是后备不是主力）、按文本接并发/过载措辞（补 5 次）。不碰 rate limit/5xx/timeout 的既有预算。配 decisionFile 可把每次决策落成 NDJSON 台账（修补成功写 outcome:\"salvaged\"）。"
   },
   "exports": {
     ".": "./index.js",
