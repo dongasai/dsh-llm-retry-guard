@@ -599,7 +599,7 @@ const J = (value) => JSON.stringify(value);
 	assert.throws(() => resolveConfig({ salvage: 'yes' }), /salvage/);
 	assert.throws(() => resolveConfig({ salvage: 1 }), /salvage/);
 
-	// ── 规则一：粘连（201/207 个真实坏样本的形态）→ 取第一个完整值 ────────────
+	// ── 规则一：粘连（201/220 个真实坏缓冲的形态）→ 取第一个完整值 ────────────
 	{
 		const repair = salvageToolArguments(GET_COMMENTS.args, GET_COMMENTS.schema);
 		assert.ok(repair, '把两个对象粘在一起必须能修');
@@ -638,7 +638,7 @@ const J = (value) => JSON.stringify(value);
 		assert.equal(grep.arguments, GREP.args.slice(0, 47), '修补结果 = 报错位置之前的那一段原文');
 	}
 
-	// ── 规则二：未闭合（6/207 个）→ 只在尾部补引号补括号 ────────────────────
+	// ── 规则二：未闭合（6/220 个）→ 只在尾部补引号补括号 ────────────────────
 	{
 		const repair = salvageToolArguments(UPDATE_ARTICLE.args, UPDATE_ARTICLE.schema);
 		assert.ok(repair, '断在字符串中间的样本必须能修');
