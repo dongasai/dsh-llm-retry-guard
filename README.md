@@ -387,6 +387,7 @@ node probe/census.mjs
 | 改了代码没变化 | 心跳 `at` 没变新 = 进程还在跑旧模块；重启 dsh |
 | `MALFORMED_RESPONSE` 还是整轮失败 | 先查台账有没有 `salvaged` 行：有 = 修补救活了但工具自己报错（那是工具的事）；只有 `retry`/`budget-exhausted` = 修补层判「修不了」已原样放行，看失败文本里的形状是不是断在逗号/冒号后、或坏缓冲不止一个 |
 | 修补了但结果不对 | 台账 `rule`/`droppedValues`：`glued` 会丢掉粘连的第二个值（它常来自另一个工具）；`tool` 字段能确认是哪个工具的参数被修了 |
+| 报错 `Unexpected non-whitespace character after JSON at position N` | 先看 `Received arguments` 是不是「两个完整 JSON 值粘连」（`...}{...`）。是 → 规则一命中，`position N` 正好是第一个值的结尾；否 → 看 `position N` 处的字符，断在逗号/冒号/XML 标签就是不修的形状 |
 | 重试了但还失败 | 是不是撞了别的终态错误（`404`/`invalid request`/`context length`），日志里 `failure.code` 是什么 |
 | 等太久 | `maxRetries` 与 `maxDelayMs`；文本路 5 次 × 60s 最坏约 3 分钟 |
 | 明明 `rate limit` 却没进本插件 | 正常：那是 `dsh-llm-retry` 的活，看它的 `llm/retry` 事件 |

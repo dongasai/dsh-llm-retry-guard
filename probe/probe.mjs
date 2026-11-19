@@ -583,6 +583,16 @@ const J = (value) => JSON.stringify(value);
 		source: 'call_00_ro1zt6fxwhqvr6m1t9pdoncc',
 		args: '{"id": 4, "title": "NewAPI 文档站 Logo（图片本地化测试）", "content": "<p>测试 emlog 图片本地化：图片先下载到本地，再通过 emlog 上传接口落到站点自己的 uploadfile 目录，正文引用站内地址，不远程外链。</p>\\n<p><img src=\\"http://192.168.0.10:8080/content/uploadfile/202611/10fd1794926953.png\\" alt=\\"NewAPI logo\\" width=\\"512\\" height=\\"512\\" /></p>\\n<p>原图地址：https://docs.newapi.pro/assets/logo.png</p>\\n<p>图片来源：NewAPI 官方文档站资源，512×512 PNG（RGBA）。</p>", "excerpt": "emlog 图片本地化测试：NewAPI 文档站 logo，下载到本地后上传至站点 uploadfile 目录，正文使用站内地址。</excerpt>\\n<tags>测试,图片本地化,emlog</tags>\\n</mcp__emlog__update_article>',
 	};
+	// 用户线上报的那个 grep 粘连样本（2026-11-19，position 47 = 第一个完整值的结尾）。
+	// 两个值都是同一个工具的参数，只是搜的目录不同（app / config）——
+	// 这正是「同一工具被并发调了两次、参数被拼进同一段文本」的样子。
+	const GREP = {
+		tool: 'grep',
+		schema: {"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for (ripgrep syntax)."},"path":{"type":"string","description":"File or directory to search. Defaults to the session workspace; a relative path resolves against it."},"include":{"type":"string","description":"One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."}},"required":["pattern"]},
+		source: 'call_00_3tm11j75gv3mr6yhd7qvdgqb',
+		args: '{"pattern": "campus|yq-tabs|院区", "path": "app"}{"pattern": "campus|yq-tabs", "path": "config"}',
+	};
+
 	// 配置项：默认开，非布尔值报错
 	assert.equal(resolveConfig().salvage, true, '就地修补默认开启（比多等 45 秒重试有用）');
 	assert.equal(resolveConfig({ salvage: false }).salvage, false);
@@ -616,6 +626,16 @@ const J = (value) => JSON.stringify(value);
 		// 跨工具污染（read 的参数后面粘了 bash 的参数）也只认 read 自己的那一份
 		const polluted = salvageToolArguments(GET_ARTICLE.args, GET_ARTICLE.schema);
 		assert.deepEqual(polluted.value, { id: 4 }, '第二个值来自别的工具（bash 的 command/description）要被整段丢掉');
+
+		// 线上报的那一例：两个值都是 grep 的合法参数（只是 path 不同），仍只取第一个
+		const grep = salvageToolArguments(GREP.args, GREP.schema);
+		assert.ok(grep, '用户线上报的 grep 粘连样本必须能修');
+		assert.equal(grep.rule, 'glued');
+		assert.deepEqual(grep.value, { pattern: 'campus|yq-tabs|院区', path: 'app' }, '只保留第一个值（path=app），第二个值整段丢掉');
+		assert.equal(grep.droppedValues, 1);
+		// 报错位置就是第一个值的结尾，修补结果必须正好是那一段（不许多一个字节）
+		assert.equal(grep.arguments.length, 47, `报错 position 47 就是第一个值的长度，实际 ${grep.arguments.length}`);
+		assert.equal(grep.arguments, GREP.args.slice(0, 47), '修补结果 = 报错位置之前的那一段原文');
 	}
 
 	// ── 规则二：未闭合（6/207 个）→ 只在尾部补引号补括号 ────────────────────
@@ -849,6 +869,48 @@ const J = (value) => JSON.stringify(value);
 		assert.equal(output.filter((chunk) => chunk.type === 'finish').length, 1, '终态只能有一个');
 		assert.equal(warns.length, 1, '修补成功要留下一条 warn（logger 是唯一实时观测通道）');
 		assert.match(warns[0][0], /就地修补/);
+	}
+
+	// 用户 2026-11-19 线上报的那一例，走完整条链路（监听 → 宿主组装）
+	{
+		const GREP_FIXTURE = {
+			tool: 'grep',
+			schema: {"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}},"required":["pattern"]},
+			source: 'call_00_campus',
+			args: '{"pattern": "campus|yq-tabs|院区", "path": "app"}{"pattern": "campus|yq-tabs", "path": "config"}',
+		};
+		const { ctx, handlers, warns } = makeContext();
+		apply(ctx, {});
+		const input = [
+			{ type: 'block-start', index: 0, blockType: 'tool-call' },
+			{ type: 'tool-call-delta', index: 0, id: GREP_FIXTURE.source, name: 'grep', argumentsDelta: GREP_FIXTURE.args },
+			...usagePart,
+			{ type: 'finish', reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'Tool call "grep": Unexpected non-whitespace character after JSON at position 47 (line 1 column 48)' } } },
+		];
+		const output = await drive(
+			handlers.get('llm/stream'),
+			input,
+			{ tools: [{ name: 'grep', description: '', parameters: GREP_FIXTURE.schema }] },
+		);
+		const close = output.find((chunk) => chunk.type === 'block-end');
+		assert.ok(close, '用户这例必须补出 block-end');
+		assert.equal(close.block.arguments, GREP_FIXTURE.args.slice(0, 47), '补出来的参数就是报错位置 47 之前那一段');
+		assert.deepEqual(JSON.parse(close.block.arguments), { pattern: 'campus|yq-tabs|院区', path: 'app' });
+		assert.deepEqual(output.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } }, '终态要换成 tool-calls，这次调用才会真的执行');
+		assert.equal(warns.length, 1, '线上这一例必须留下一条修补记录');
+
+		// 再用宿主的 BlockAssembler 认一遍：下游拿到的确实是一次正常工具调用
+		const BlockAssembler = await loadAssembler();
+		if (BlockAssembler !== undefined) {
+			const assembler = new BlockAssembler();
+			for (const chunk of output) assembler.push(chunk);
+			const blocks = assembler.blocks();
+			const call = blocks.find((block) => block.type === 'tool-call');
+			assert.equal(call.id, GREP_FIXTURE.source);
+			assert.equal(call.name, 'grep');
+			assert.deepEqual(JSON.parse(call.arguments), { pattern: 'campus|yq-tabs|院区', path: 'app' });
+			assert.deepEqual(assembler.finish, { kind: 'tool-calls' }, '组装器看到的终态必须是正常结束');
+		}
 	}
 
 	// 各种「拿不准」都必须原样放行（交回重试）
