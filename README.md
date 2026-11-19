@@ -2,427 +2,569 @@
 
 **兜底重试 + 就地修补：让「本会终止整轮」的失败既不白等，也不白死。**
 
-上游把失败报成 `dsh-llm-retry` 不认识的样子时（码不在它的 `retryableCodes` 表里，
-或干脆只有一句文本），dsh 原来**一次都不重试**，整轮直接失败。本插件分两层接住：
+dsh 内置的 `@deepseek-ai/dsh-llm-retry` 只按**失败码**重试它认识的那几种
+（默认 `EMPTY_RESPONSE` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT`，
+5 次、500ms 起、10s 封顶）。两类真实失败漏在它之外，都会让整轮直接失败：
 
-| 层 | 触发 | 做什么 | 默认 |
+| 漏在哪 | 上游报什么 | 为什么不重试 |
+| --- | --- | --- |
+| 采样把工具参数写成坏 JSON | `MALFORMED_RESPONSE`（适配器在发 `block-end` 之前就抛） | 该码不在任何默认 `retryableCodes` 表里 |
+| 网关把并发超限报成一句话 | `PI_AI_ERROR`（`Concurrency limit exceeded…`） | 适配器只按文本归类，一个关键词都不中 |
+
+本插件补这一半，分两层，默认全开：
+
+| 层 | 挂在哪 | 什么时候动手 | 做什么 |
 | --- | --- | --- | --- |
-| 就地修补（`llm/stream`） | 采样把工具参数写成坏 JSON，`finish` 报 `MALFORMED_RESPONSE`，且**修得好** | 直接补一个 `block-end` 把这次调用救活，不重试、不等待 | 开 |
-| 兜底重试（`agent/request-error`） | 上面没修（或别的瞬态失败） | 按退避重跑本步 | 见下表 |
+| 就地修补 | `llm/stream` | 参数坏、且**修得回来** | 补一个 `block-end` 把这次工具调用救活，不等待 |
+| 兜底重试 | `agent/request-error` | 上面没修（或别的瞬态失败） | 退避后重跑本步，不改请求体 |
 
-重试层默认接两类：
+关键事实：修补对真实坏缓冲的覆盖率是 **207/220**，而重试对 `MALFORMED_RESPONSE`
+的实测治愈率是 **0/41**（见[数据基线](#数据基线)）。所以主力是修补，重试只是后备。
 
-| 类型 | 判定 | 默认预算 |
+**为什么不改 `node_modules` 里的分类器**：dsh 跑在 `~/.npm/_npx/<hash>/` 下，
+改那里的文件会在换版本时随目录一起废掉；本插件住在 profile 里，升级不动它。
+两条接缝（`agent/request-error`、`llm/stream`）都是公开扩展点，插件不碰网络凭据、
+不改写请求体。
+
+| 文档 | 只写 | 不写 |
 | --- | --- | --- |
-| 采样坏掉的工具参数 JSON（`MALFORMED_RESPONSE`） | 按失败码 | 补 4 次（≈3s + 6s + 12s + 24s ≈ 45s） |
-| 并发/过载措辞（`Concurrency limit exceeded…`） | 按文本 | 补 5 次（3s→60s） |
+| 本文件 | **怎么用**：装、配、确认、协议、排错、验证、边界 | 设计取舍与推导过程 |
+| [`index.js`](index.js) 文件头 | **为什么**：「一个 bundle 两半」的取舍、被否掉的方案、上游根因 | 装法与操作步骤 |
+| [AGENTS.md](AGENTS.md) | 给 agent 的硬约束 | 用户用法 |
 
-为什么要有第一层：**重试对 `MALFORMED_RESPONSE` 的实测治愈率是 0/41**（见
-「实测基线」）。这码不是概率性的，是确定性的 —— 同一条请求、同一个工具表，
-模型会**用同样的方式再粘一次**。所以先把已经到手的坏参数修好，比多等 45 秒强。
+本仓库不另建 `IMPLEMENTATION.md`：设计取舍集中在文件头那 138 行里，
+避免第三份文档跟着过期。
 
-## 症状与根因
+## 功能列表
 
-### 一、`MALFORMED_RESPONSE`：模型把两次工具调用粘成一个 JSON
+**自动兜底层（对模型不可见）**
 
-真实现场（2026-11-11，本插件工作区的 journal）：
+- 修好「两个完整 JSON 值粘连」的参数：取第一个值，按该工具 schema 校验后补
+  `block-end`（真实样本 201/201 通过）。
+- 修好「尾部没闭合」的参数：补引号、按扫描记录的括号类型补右括号（6/6 通过）。
+- 修不好就**一格不动**地原样放行，行为与不装本插件完全一致。
+- 对 `MALFORMED_RESPONSE` 兜底重试 4 次：3s → 6s → 12s → 24s（合计 36–54s，抖动 ±20%）。
+- 认并发/过载措辞并兜底重试 5 次：3s → 6s → 12s → 24s → 48s（合计 74.4–111.6s）。
+- 按码命中不看文本，适配器改文案也不会漏；只有码没命中时才走文本词表。
 
-```
-assistant/attempt finish {kind:"error", failure:{code:"MALFORMED_RESPONSE",
-  message:'Tool call "bash": Unexpected non-whitespace character after JSON at position 165
+**运维侧（自证与审计）**
 
-Received arguments:
-{"command": "ls", "description": "…"}{"command": "pwd", "description": "…"}'}}
-turn/end          {kind:"error", ...}          ← 整轮结束，用户得自己再说一遍「继续」
-```
+- 心跳文件：每次 `apply()` 覆写一行 JSON，证明「这一行真的挂上了、跑过了」。
+- 决策台账：每次决策追加一行 NDJSON，用来回答「到底重试了没有、修了没有」。
+- 全部行为可配（预算、退避、抖动、追加码、追加正则、关掉修补层）。
 
-根因在采集侧：适配器把流式 `toolcall_delta` 攒成 `arguments` 后 `JSON.parse`，
-两个调用被拼进同一个 arguments 就解析失败，`toStreamChunks` 直接
-`throw new LlmError(..., "MALFORMED_RESPONSE")`。**这不是请求体的问题** ——
-但也不像早先以为的「重发一次就正常」：全量普查里 40 个含该码的步，**没有一个**
-被后续重采样救回来（见「实测基线二」）。
+**不提供什么**
 
-关键的一点：参数文本其实**已经完整地到达了**（`toolcall_delta` 一段段都吐完了），
-`toolcall_end` 只是发现 `argumentsError` 后**不发 `block-end`** 就直接抛。
-所以坏掉的是一个**有信息在手、只差收尾**的东西 —— 这正是修补层能成立的根据。
+- 不给模型任何工具，不在界面加面板、按钮或设置页。
+- 不重试 `RATE_LIMIT` / `429` / `5xx` / `TIMEOUT` —— 那是 `dsh-llm-retry` 的预算。
+- 不改写请求体、不改写错误文本、不重新归类上游错误。
+- 不修「JSON 中途切成 XML 参数语法」的 13 个样本（见[已知边界](#已知边界)）。
+- 不把粘连的两个值合并（实测多救 0 个，只增加跨工具污染）。
 
-三步链路，任何一步不通就没有兜底：
+## 快速开始
 
-| 步 | 位置 | 行为 |
-| --- | --- | --- |
-| 1 | 模型采样 | 两次 `toolcall` 粘进同一个 arguments 缓冲区 |
-| 2 | `@deepseek-ai/dsh-llm-pi-ai` 的 `toStreamChunks` | 解析失败 → 不发 `block-end`、抛 `MALFORMED_RESPONSE` |
-| 3 | `@deepseek-ai/dsh-llm-retry` | 只重试 provider 的 `retryableCodes`（默认 `EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT`）；`MALFORMED_RESPONSE` 不在表里 → 直接 `next()`，放弃 |
-| 4 | 本插件的修补层 | 在 `llm/stream` 上接住：坏参数修得回来就补 `block-end`，这次调用照旧执行 |
-| 5 | 本插件的重试层 | 修不回来才退避重跑本步（`agent/request-error`） |
+### 1. 装插件
 
-### 二、并发限流的措辞识别不出来
+本包 `private: true`、**没有 registry 装法**（不能写 `dsh plugin add <包名>`）。
+只想用 → 方式一或方式二；边改边用 → 方式三。
 
-另一类同源问题：网关返回 `Concurrency limit exceeded for user, please retry later`，
-`classifyPiAiError` **只按错误文本**归类，这句一个关键词都不中 → 兜底码
-`PI_AI_ERROR` → 同样不在码表里 → 一次都不重试。
+#### 方式一：Web 界面（推荐）
 
-同一会话里 `502` / `504` / `429` / `TRANSPORT` 都正常退避过，**只有这两类漏网** ——
-说明不是重试没开，是这两个失败没被分类。
+DSH Web → 左侧栏**插件** → **添加插件** → 填入下面的 git 地址（或本仓库绝对路径）
+→ **安装** → 装完点**立即启用**。
 
-## 为什么是插件而不是改依赖
+仓库地址：<https://github.com/dongasai/dsh-llm-retry-guard>
 
-dsh 跑在 `~/.npm/_npx/<hash>/`，改那里的 `classifyPiAiError` 或 `toStreamChunks`
-会在换版本时随目录一起废掉。`agent/request-error` 是公开扩展点，payload 里带着完整
-`failure`，返回 `{ kind: 'retry' }` 即重试本步（`dsh-agent-loop` 派发后
-`if (action?.kind !== 'retry') throw ...; continue`）。本插件住在 profile 里，dsh 升级不动它。
+- 「添加插件」接受：插件包名（npm 包名）、Git 地址、压缩包、**本地绝对路径**
+  （填相对路径会直接报 `a local path must be absolute`）。
+- 装完不点**立即启用**，就只是「装着但没启用」，插件行不会挂载。
+- 只有侧栏这个「插件」页能装和开关；**设置 → 内置插件**里的清单是只读的。
 
-**为什么修补层挂在 `llm/stream` 而不是又去改 `toStreamChunks`**：
-`llm/stream` 是同一类公开扩展点（`streamWithRegistration` 里的 waterfall），
-监听器可以直接返回自己的流、接管下游。`prepareCall` 返回的 `stream(request)`
-也走这条瀑布，所以**两条请求路径一个钩子全覆盖**。
-而且这一层拿到的就是**适配器已经产出的 chunk**（文本 delta、deltas、usage 都在手），
-补一个 `block-end` 就够了，用户看到的输出一个字都不用改。
-
-**为什么按码比按文本稳**：`MALFORMED_RESPONSE` 的 message 里带着模型吐出的原文，
-措辞随模型和工具名变化；按码判定只依赖契约，适配器一升级改文案也不会漏。
-
-## 装
-
-本包 `private: true`、未发布，只能按本地路径装：
+#### 方式二：命令行 · git 源（分发）
 
 ```bash
-# 源码目录（本文件所在目录）
-/data/ai/dsh/dsh_llm_retry_guard
+dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard
+# 或
+dsh plugin --profile web add git+https://github.com/dongasai/dsh-llm-retry-guard.git
+# 钉版本（锁到某个发布标签；不带 # 则跟 main 走，每次装到的都可能是新代码）
+dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard#v0.4.0
 ```
 
-- **Web 界面**：侧栏 → 插件 → 添加插件 → 填上面的绝对路径 → 安装 → **立即启用**。
-- **命令行/等价写法**：profile 的 `package.json` 加
-  `"@dongasai/dsh-llm-retry-guard": "link:/data/ai/dsh/dsh_llm_retry_guard"`，
-  `dsh.profile.bundles` 里加 `@dongasai/dsh-llm-retry-guard`，然后在该目录 `pnpm install`。
+装进来的是**副本**：之后改本仓库代码不影响已装的副本（想边改边用走方式三）。
+
+#### 方式三：命令行 · 本地目录（link，开发）
+
+```bash
+dsh plugin --profile web add link:<本仓库绝对路径>
+```
+
+装成 `link:` 依赖，代码改动立刻是「已装的那份」。
+
+- 改 [`index.js`](index.js)：**要重启 dsh**。本包是纯 Host（没有 `client.js`），
+  没有「刷新页面就生效」那半边。
+- 「重启」指重启 dsh 进程：运行中的插件行是启动时合成的，profile 文件改了不会热换实现。
+
+#### 四条通用坑
+
+1. `--profile` **必填**（不写直接报 `required option '--profile <name>' not specified`）。
+2. 只加依赖不入 `dsh.profile.bundles` = 装了不挂载。
+3. git spec 必须带 `github:` 或 `git+`（`git@github.com:…` 这种 scp 写法会被 pnpm
+   当路径，装成指向不存在目录的 `link:` 死链）。
+4. 钉版本的 tag 必须真实存在：本仓库当前最新 tag 是 `v0.4.0`，对应 `package.json` 的
+   `0.4.0`；不带 `#` 就跟 `main` 走。tag 名不存在（例如把 `v0.4.0` 写成 `0.2`）必然装不上。
+
+#### 装完确认
+
+```bash
+dsh --profile web --dump-config | grep -A2 'id: llm-retry-guard'
+```
+
+期望看到（`config` 段只会出现你自己配的那几项）：
+
+```yaml
+- id: llm-retry-guard
+  name: '@dongasai/dsh-llm-retry-guard'
+```
+
+没这一行 = 没进 `dsh.profile.bundles`，或包名解析失败。
+
+**运行中的实例要重启才会加载它。**
+
+### 2. 配
+
+不用配就能用（默认路径：修补开 + 按码 4 次 + 按文本 5 次）。要自证就配两个文件：
+
+```yaml
+# profile 的 cordis.patch.yml，按 id 覆盖本插件那一行
+- id: llm-retry-guard
+  config:
+    mountFile: ~/.dsh/storages/llm-retry-guard.mount
+    decisionFile: ~/.dsh/storages/llm-retry-guard.decisions.jsonl
+```
 
 **不用手写 cordis 行**：`package.json` 声明了 `dsh.bundle.patch`，生效行来自本包自带的
-[cordis.patch.yml](cordis.patch.yml)。改配置就改那里（profile 层的 `cordis.patch.yml`
-按 id `llm-retry-guard` 覆盖同一行）。
+[cordis.patch.yml](cordis.patch.yml)（`insert` 一行，id `llm-retry-guard`）。
 
-## 配置
+| 情况 | 界面/文件显示 | 你要做什么 |
+| --- | --- | --- |
+| 只想确认装上了 | 无任何界面变化 | 配 `mountFile`，重启后看心跳 |
+| 想事后查「到底重试了没有」 | 无任何界面变化 | 配 `decisionFile`，`grep` 对应 `code` |
+| 某个 provider 自造措辞 | 台账里 `passed-through` | 加 `extraPatterns`（正则源码，大小写不敏感） |
+| 400 也想重试 | 台账里 `passed-through`（码是 `INVALID_REQUEST`） | 显式 `retryCodes: [INVALID_REQUEST]` + `maxRetriesByCode: {INVALID_REQUEST: 2}` |
 
-全部有默认值，`config` 写哪项覆盖哪项：
+全部配置项与默认值：
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `maxRetries` | `5` | 同一步最多兜底几次；用完交回核心（按原错误失败） |
 | `initialDelayMs` | `3000` | 首次退避 |
 | `maxDelayMs` | `60000` | 退避上限 |
-| `jitterRatio` | `0.2` | 抖动比例，0 表示不抖 |
-| `extraPatterns` | `[]` | 追加文本模式（正则源码，不区分大小写），叠加在内置词表之上 |
-| `retryCodes` | `[]` | **追加**按失败码兜底（并进生效码表）。内置已含 `MALFORMED_RESPONSE`，这项是给它之外的码用的；填 `PI_AI_ERROR` 会连 `deferred`/`ended pending` 这类确定性错误一起重试，不建议 |
-| `maxRetriesByCode` | `{}` | 按失败码覆盖重试次数，如 `{ INVALID_REQUEST: 2 }`。只能比全局 `maxRetries` 更保守（验证会拒掉更大的值）；内置 `{ MALFORMED_RESPONSE: 4 }`，全局调小到 1/0 时它也自动跟着收窄 |
-| `salvage` | `true` | 就地修补：坏采样的工具参数能修好时直接补 `block-end` 救活本步，不重试。`false` 关闭（只留重试层） |
-| `mountFile` | 不写 | 挂载心跳文件路径；配了就每次 `apply()` 覆写一行 JSON，用来证明这一行真的挂上去了（见「验证」）。`false` 关闭 |
-| `decisionFile` | 不写 | 决策台账（NDJSON）路径；配了就把每次决策追加一行（`retry` / `budget-exhausted` / `passed-through` / `skipped-aborted`），带 `turn`/`step`/`code`/`attempt`/`budget`/`delayMs`。用来回答「到底重试了没有」（见「行为证据」）。`false` 关闭 |
+| `jitterRatio` | `0.2` | 抖动比例，`0` 表示不抖 |
+| `retryCodes` | `[]` | **追加**按失败码兜底（并进生效码表，内置已含 `MALFORMED_RESPONSE`）。别填 `ABORTED` / `CONTEXT_WINDOW_EXCEEDED` 这类确定性失败 |
+| `maxRetriesByCode` | `{MALFORMED_RESPONSE:4}` | 按码覆盖预算；只能比全局 `maxRetries` 更保守（更大或负数会被 `resolveConfig` 拒掉），全局调小到 1 时它也自动收窄 |
+| `extraPatterns` | `[]` | 追加文本模式（正则源码），叠加在内置词表之上 |
+| `salvage` | `true` | 就地修补开关；`false` = 只留重试层 |
+| `mountFile` | 不写 | 挂载心跳路径；`false` 关闭 |
+| `decisionFile` | 不写 | 决策台账路径；`false` 关闭 |
 
-生效码表 = 内置 `{ MALFORMED_RESPONSE }` ∪ 你填的 `retryCodes`。**按码命中不看文本**，
-所以适配器改文案也不会漏；反过来，码没命中时才会走文本词表。
-
-内置词表（不区分大小写）：`concurrency limit…`、`concurrent requests/sessions/jobs/calls`、
+内置文本词表（不区分大小写）：`concurrency limit…`、`concurrent requests/sessions/jobs/calls`、
 `too many concurrent`、`(max) parallel(ism) limit`、`overloaded`、`server busy`、`queue full`。
 
-**刻意不含** `rate limit` / `429` / `5xx` / `timeout`：那些已由 `dsh-llm-retry` 归类并花
-该 provider 自己配的预算（例如 `agentied` 是 20 次、退避到 220s）。再兜一层会突破预算，
-所以两类失败严格不重叠。
+**`MALFORMED_RESPONSE` 为什么只给 4 次**：它实测治愈率 0/41，每次只是白烧 36–54s
+再整轮失败。4 次是给「修补没救到、而这次恰好是毛刺」留的余量，不是主力手段。
+想更耐心就调高 `maxRetriesByCode.MALFORMED_RESPONSE`；想更快失败就调成 0（只剩修补层）。
 
-**`400 invalid request` 想重试也可以，但它不是默认项**（结构性居多）。要开就由使用方点名：
+### 3. 用
 
-```yaml
-- id: llm-retry-guard
-  config:
-    retryCodes: [INVALID_REQUEST]
-    maxRetriesByCode: { INVALID_REQUEST: 2 }   # 只试 2 次（≈3s + 6s），不是全局的 5 次
-```
+装好、重启后**不需要任何操作**：下一次采样把参数写坏时插件自己接住 ——
+修得好就继续跑工具，修不好就退避重试。
 
-理由：400 多数是**结构性**的（请求体里有网关不认的东西：跨模型历史、`developer` 角色、
-动态加进来的工具 schema），同一份请求重发还是同一个 400；只有少数是网关瞬时抽风。
-两类用同一个预算表达不了，所以按码给窄预算——偶发能救回来，结构性的只多花约 9 秒就照原样失败。
-
-**为什么 `MALFORMED_RESPONSE` 给 4 次而不是全局的 5 次**：实测（见「实测基线二」）
-这个码的重试治愈率是 **0/41**，每次只是白烧 45 秒再整轮失败。给 4 次是给「修补层没救到、
-而这次恰好是概率性毛刺」留的余量，不是主力手段 —— 主力是上面的就地修补。
-真觉得该更耐心，就把 `maxRetriesByCode.MALFORMED_RESPONSE` 调高；想更快失败就调成 0（只剩修补层）。
-
-## 边界
-
-- 只管**模型请求**这一步；工具、压缩、子代理失败不走这里。
-- 重试走的是 `dsh-agent-loop` 的 `step()` 内层循环（`continue`），`firstAttempt` 此时已是
-  `false`，所以**不会重复追加用户消息**；同一份请求体原样重发，只是重新采样。
-- `MALFORMED_RESPONSE` 实测是**确定性**的：40 个含该失败的步里，被后续重采样救回来的是 **0**。
-  所以这一层的主力是就地修补；重试只作后备（4 次 ≈ 45 秒）。
-- 修补层**只做加法**：只在 `finish.kind === 'error' && code === 'MALFORMED_RESPONSE'` 且修得好时动手，
-  其余一切情况（含 `aborted`、坏缓冲不止一个、没有工具名/id、结果过不了 schema）原样放行，
-  与不装本层完全等价。修不好时参数会走到 `parseArguments` → schema 报错 → 可恢复的
-  `toolErrorResult`，不会重新打死整轮。
-- `INVALID_REQUEST` 覆盖的不只 400：「payload too large / 413 / request body too large」也被该适配器归到同一个码，
-  所以开了 `retryCodes: [INVALID_REQUEST]` 之后，超大请求体也会被无用地试 2 次（约 9 秒）再照原样失败。
-- `maxRetriesByCode` 里残留但不生效的键不会影响判定：只有码本身在生效码表里才吃按码预算
-  （否则删了 `retryCodes` 却留着 `INVALID_REQUEST: 2`，会让人误以为它还生效）。
-- 计数在内存、按 `turn:step` 清零，不跨进程持久化（单次重试最长 60s，无必要）。
-- 自证只有心跳文件：`ctx.logger` 在本 harness 里不落盘（内存缓冲无人读），所以别指望启动日志。
-- 不往 session 写插件记录：失败的 `assistant/attempt` 事件已经留在 journal 里，
-  「几次失败 attempt 之后成功」本身就是这次兜底的可审计证据。
-- 用户点停止 / 会话取消：等待期收到 abort 时**不**再重试，把决策交回核心按原失败收尾。
-- 不与 `dsh-llm-retry` 抢同一个失败：顺序无关（它 `return next()` 时我们接管；我们先注册则直接短路），
-  因为判定条件（码表 / 文本）互不重叠。
-
-## 验证
+### 4. 确认它真的在工作
 
 ```bash
-node probe/probe.mjs            # 回归探针：纯函数 + 两个接缝的行为，零外部依赖、不起 dsh
-node probe/census.mjs          # 取证脚本：全库扫坏缓冲，算重试治愈率与形态分布
-node probe/census.mjs --schemas <schema表>   # 再加上「修补结果过工具 schema」的统计
-node probe/replay.mjs          # 全链路回放：每个真实坏样本走「插件 → 真 cordis 瀑布 → 宿主 Accumulator → 宿主 Assembler」
+cat ~/.dsh/storages/llm-retry-guard.mount
+# {"at":"2026-11-18T16:12:32.956Z","pid":1023238,"name":"llm-retry-guard",
+#  "maxRetries":5,"initialDelayMs":3000,"maxDelayMs":60000,"jitterRatio":0.2,
+#  "extraPatterns":0,"retryCodes":["MALFORMED_RESPONSE","INVALID_REQUEST"],
+#  "maxRetriesByCode":{"MALFORMED_RESPONSE":4,"INVALID_REQUEST":2},
+#  "salvage":true,"decisionFile":"…/llm-retry-guard.decisions.jsonl"}
 ```
 
-`probe/replay.mjs` 是这轮最硬的证据来源，两个脚本的分工：
+判据三条，缺一不可：
 
-| 脚本 | 回答的问题 | 依赖 |
+1. 文件存在；
+2. `at` 是刚才、`pid` 是当前 dsh 进程号（改完代码重启后 `at` 必须变新）；
+3. `salvage` 是 `true`（只表示这一层开着，不代表它干过活）。
+
+上面这份是本机实际内容，`retryCodes` / `maxRetriesByCode` 里多出来的
+`INVALID_REQUEST` 来自 profile 的显式点名，不是插件默认值。
+
+**心跳只证明装上，证明不了动作** —— 要证明动作，看台账：
+
+```bash
+grep '"outcome":"salvaged"' ~/.dsh/storages/llm-retry-guard.decisions.jsonl | tail -1
+# {"at":"2026-11-18T03:47:53.441Z","pid":597975,"provider":"opendisign",
+#  "model":"deepseek-v4.1-flash-eco","code":"MALFORMED_RESPONSE","outcome":"salvaged",
+#  "tool":"bash","index":0,"rule":"glued","droppedValues":1,"argumentsBytes":405,"message":"…"}
+```
+
+## 结构
+
+| 文件 | 作用 |
+| --- | --- |
+| [`index.js`](index.js) | 全部实现：配置校验、判据、退避、`agent/request-error` 处理器、`llm/stream` 修补层；前 138 行文件头写为什么 |
+| [`cordis.patch.yml`](cordis.patch.yml) | 装配行（`insert`，id `llm-retry-guard`）+ 带注释的配置样例 |
+| [`probe/probe.mjs`](probe/probe.mjs) | 回归探针：纯函数 + 两条接缝的行为，零外部依赖 |
+| [`probe/census.mjs`](probe/census.mjs) | 取证脚本：全库扫坏缓冲、算重试治愈率、按形态分类 |
+| [`probe/replay.mjs`](probe/replay.mjs) | 全链路回放：真实坏样本 → 插件 → 真 cordis 瀑布 → 宿主组装器 |
+| [`package.json`](package.json) | 包名、`exports`、`dsh.bundle.patch` 声明、三个 `scripts` |
+
+**Host 面**：零运行期依赖（只用 `node:fs`），`ctx` 上只用三样东西 ——
+`ctx.on`（注册两条接缝）、`ctx.logger.warn`（内存日志，不落盘）、
+`ctx.effect`（卸载时打断正在等待的退避）。没有 `inject`、没有 `provide`、
+没有可选服务，因此没有任何降级分支。
+
+**扩展点占用**（两条都用 `ctx.on(name, listener)` 注册，不传第三参数）：
+
+| 扩展点 | 注册物 | 条件 | order / priority / patterns |
+| --- | --- | --- | --- |
+| `agent/request-error` | 一个 waterfall 监听器 | 恒开 | 都没设：`prepend` 未传（追加到尾部）、无 `global`、无优先级、无 `patterns` |
+| `llm/stream` | 一个 waterfall 监听器 | 仅 `salvage: true` | 同上；直接 `return` 自己的流，接管下游 |
+
+因为是 waterfall 而非独占钩子，注册顺序不影响结论：`dsh-llm-retry` 在码不在表里时
+`return next()`，走到谁都会得到 `{kind:'retry'}`。`salvage: false` 时**完全不注册**
+`llm/stream`（否则会白扣住一个 `finish`）。
+
+**不占**：没有 HTTP 路由、没有槽位、没有模型工具、没有设置页、没有 `client.js`
+（浏览器半边不参与，刷新页面不会让任何改动生效）。
+
+## 线上协议
+
+本插件不开路由、不暴露任何端点。它的「协议」是两条接缝的报文形状。
+
+### 接缝一：`agent/request-error`（waterfall）
+
+请求 payload（只读，由 `dsh-agent-loop` 派发）：
+
+```json
+{
+  "turn": 4,
+  "step": 23,
+  "provider": "opendisign",
+  "failure": { "code": "MALFORMED_RESPONSE", "message": "Tool call \"read\": …" },
+  "retryPolicy": { "mode": "normal", "maxRetries": 5, "retryableCodes": ["…"], "backoff": {} },
+  "signal": "AbortSignal"
+}
+```
+
+插件只用 `turn` / `step` / `provider` / `failure` / `signal` 五个字段；
+`retryPolicy` 是 `dsh-llm-retry` 用的，本插件只读不写，也不据此改预算。
+
+返回值只有三种含义：
+
+| 返回 | 含义 |
+| --- | --- |
+| `{ kind: 'retry' }` | 重试本步（`dsh-agent-loop` 走 `continue`，`firstAttempt` 已是 `false`，**不会重复追加用户消息**） |
+| 调用 `next()` 后不返回自定义值 | 交回核心，按原错误失败 |
+| abort 期间返回 `undefined` | 同上：把决策交回核心收尾 |
+
+### 接缝二：`llm/stream`（waterfall）
+
+输入是下游的 `AsyncIterable<chunk>`，输出是自己生成的流。插件只认四种 chunk，
+其余原样透传：
+
+| chunk | 插件怎么用 |
+| --- | --- |
+| `tool-call-delta` | 按 `index` 累积 `id` / `name` / `argumentsDelta`（已闭合的 index 不再收） |
+| `block-end` | `block.type === 'tool-call'` 时标记该 index 已闭合、丢弃累积缓冲 |
+| `finish` | 扣住不吐，等流结束再决定吐原始的，还是吐修补后的 |
+| 其余（`block-start` / `text-delta` / `usage` …） | 原样透传 |
+
+坏采样的流尾长这样（`tool-call-delta` 一段段都到了，但**没有** `block-end`）：
+
+```json
+{"type":"tool-call-delta","index":2,"id":"call_00_…","name":"mcp__emlog__get_comments","argumentsDelta":"{\"count\": 5}"}
+{"type":"usage","usage":{"inputTokens":1200,"outputTokens":88}}
+{"type":"finish","reason":{"kind":"error","failure":{"code":"MALFORMED_RESPONSE","message":"…position 9…"}}}
+```
+
+修得好时，最终只多一个 `block-end`、并把错误 `finish` 换掉：
+
+```json
+{"type":"block-end","index":2,"block":{"type":"tool-call","id":"call_00_…","name":"mcp__emlog__get_comments","arguments":"{\"id\": 1}"}}
+{"type":"finish","reason":{"kind":"tool-calls"}}
+```
+
+放行（不修）的条件，任一条成立即原样透传：
+
+| 条件 | 原因 |
+| --- | --- |
+| `finish.kind` 不是 `error`，或码不是 `MALFORMED_RESPONSE` | `aborted` 与别的码不归这一层 |
+| 未闭合缓冲不只一个 / 一个都没有 | 协议实测恒为 1 个（220/220）；多于 1 个时无法确定该补哪块 |
+| 缺 `id` 或工具名 | 合成的调用无法被下游认领，空 `id` 在并行工具批里会互相撞车 |
+| 工具不在本次请求的 `tools` 里 | 没有 schema 可校验 |
+| 两条规则都不成立，或结果过不了 schema | 宁可修不好，也不要修错 |
+| 参数文本超 200,000 字符 | 挡住「异常长输入 + 无界扫描」 |
+
+放行时抛出的错误原样抛给下游，已吐出的 chunk 一个不丢。
+
+## 安全模型
+
+1. **信任围栏**：只在进程内处理已经到达的 chunk。不发起新请求、不重发采样、
+   不读网络凭据、不碰 `baseURL` / `apiKey`（请求对象只读，从不改写）。
+2. **密钥不出 Host**：心跳与台账只写失败码、`tool`、`rule`、字节数，
+   以及失败消息的前 160 字符（超长时补 `…`）；不写请求体、不写响应原文、不写文件内容。
+3. **操作白名单**：修补只允许两个动作 —— 补**一个** `block-end`、
+   把错误 `finish` 换成 `{kind:'tool-calls'}`。不删 chunk、不改已有 chunk、不重排顺序。
+4. **不静默重试**：配了 `decisionFile` 时每个决策都落一行（含 `attempt` / `budget` /
+   `delayMs`）；用户点停止（abort）期间**不**重试，直接交回核心。
+5. **失败不改行为**：心跳/台账写失败只吞掉异常，不影响主路径；修补判据抛错一律
+   退化成原样放行。
+
+**这不是什么**：
+
+- 不是权限隔离 —— 能改本机 profile 的人本来就能改插件代码；
+- 不是错误分类修复 —— 上游把并发限流归成 `PI_AI_ERROR` 这件事没被纠正，
+  本插件只是按文本接住它；
+- 不是「所有错误都重试」—— `RATE_LIMIT` / `5xx` / `TIMEOUT` 由 `dsh-llm-retry`
+  按 provider 预算处理，本插件刻意完全不碰，避免两层叠加突破预算。
+
+## 与 Agent 的关系
+
+- **不给模型任何工具**：本插件不注册 tool，模型看不到「修补」「重试」这类能力。
+- **两条接缝对模型不可见**：被修补的那次工具调用，模型看到的就是一次正常返回；
+  「刚才重试了 3 次」也不会写进上下文。
+- **隔离规则**：插件不向 prompt 注入任何东西，不读会话内容，只处理流里的 chunk
+  与失败对象；台账/心跳是给人看的旁路文件。
+- **人机差异**：人能看到心跳、台账、界面上的错误横幅；模型只看到「成功」或「失败」。
+  想分辨「没重试」与「重试到用满预算」，只能由人查台账。
+
+## 排错
+
+先看两件事：**心跳文件在不在**（决定装没装、跑没跑 `apply()`），
+再 `grep` **台账里这个码的行**（决定进没进钩子、判据命中没有）。
+
+| 现象 | 原因 | 处置 |
 | --- | --- | --- |
-| `probe/probe.mjs` | 每条规则/边界对不对（含 20 个「必须拒绝」的形状） | 零依赖 |
-| `probe/census.mjs` | 坏样本长什么样、重试到底救不救得回 | 只读 journal |
-| `probe/replay.mjs` | 真实样本走完整条链路后，下游拿到的是不是一次能用的调用 | 需要本机 dsh checkout（否则报错退出，不假装通过） |
+| 完全不重试、也不修补 | 这一行没装进 profile / 没启用 | 侧栏**插件**页确认开关；`dsh --profile web --dump-config \| grep -A2 'id: llm-retry-guard'` |
+| 心跳文件不在 | 同上，或加载时报错 | 看 `--dump-config` 里有没有这一行；没有就重装或补 `dsh.profile.bundles` |
+| 心跳在、台账一行都没有 | 插件挂了但这次失败没进钩子 | 确认失败发生在**模型请求**这一步（工具/压缩/子代理失败不走这两条接缝） |
+| 心跳在、只有 `passed-through` | 判据不命中：码不在生效码表、文本也不匹配 | 看该行 `code` 与 `message`，决定加 `retryCodes` 还是 `extraPatterns` |
+| 台账里有 `salvaged`，但工具仍报错 | 修补救活了调用，报错来自工具自己（schema/权限/路径） | 看该行 `tool` / `rule` / `droppedValues`；不是本插件的问题 |
+| 修补了但参数不对 | `glued` 规则会丢掉粘连的第二个值（它常来自**另一个工具**） | 台账 `droppedValues` + `tool` 确认是哪个参数被修；必要时 `salvage: false` |
+| 报错仍是 `Unexpected non-whitespace character after JSON at position N` | 形状不在两条规则内（断在逗号/冒号后、XML 中途、括号对不上、坏缓冲 ≥2） | 看 `Received arguments` 里 `position N` 处的字符：是 `}{` 就该被修，否则是已知未修形状 |
+| 动了代码但行为没变 | Node 缓存了已加载的模块实例，进程还在跑旧实现 | 重启 dsh；判据是心跳 `at` 变新 |
+| 装完就报 `restart-required` / `no-hmr` | 该 profile 没开 HMR，保存的变更要重启才应用 | 重启 dsh 实例 |
+| 重试很久最后还是失败 | 撞上 `budget-exhausted`（预算用完），或另一个终态错误 | 台账看 `attempt` / `budget`；结构性错误（`invalid request` / `context length`）别加预算 |
+| 等太久 | `maxRetries` 与 `maxDelayMs` 组合太大 | 文本路 5 次最多约 111.6s；按需调小 `maxRetries` 或 `maxDelayMs` |
+| 明明 `rate limit` 却没进本插件 | 正常：那是 `dsh-llm-retry` 的活（默认 `retryableCodes` 含 `RATE_LIMIT`） | 看它的 `retryPolicy.retryableCodes` 与 `maxRetries` |
+| `dsh plugin add link:…` 报 `a local path must be absolute` | 填了相对路径 | 换绝对路径 |
+| git 装法钉的 tag 不存在 | tag 名拼错，或该版本还没打 | `git ls-remote --tags origin` 列出真实 tag；本仓库当前是 `v0.4.0` |
+| 心跳 `pid` 不是当前 dsh | 多个 dsh 实例写同一个心跳路径 | 每个 profile 用各自的 `mountFile` |
+| `--dump-config` 报 `EROFS` | 该 profile 目录不可写（它会写 `package.json.lock`） | 换有写权限的机器/用户，或用侧栏插件页看状态 |
 
-`replay.mjs` 的验收标准：**判据说能修就必须真修好**（恰好一个 `tool-call`、`id`/`name` 与流一致、
-`arguments` 可 `JSON.parse` 成对象、必填字段齐、终态 `{kind:'tool-calls'}`、该块恰好 1 个 `block-end`）；
-**判据说不能修就必须一格不动地放行**（终态仍是 `error`）。判据不是另写一份，而是直接调用
-`index.js` 导出的 `salvageToolArguments` —— 这样核对的是「插件行为」与「它自己的判据」一致。
-工具 schema 从同一批 journal 的 `request/header` 事件现取。
+环境干扰两条：`probe/census.mjs` 与 `probe/replay.mjs` 读 `~/.dsh/sessions`
+（用 `zstd` 解压）、`replay` 还要找到本机 dsh checkout；在只读沙箱里跑，
+写 `~/.dsh` 会 `EROFS`（只影响写，不影响读）。
+
+## 怎么验证
+
+分两层：命令行能验什么，界面上要勾什么。
+
+### 命令行
+
+| 命令 | 期望输出 | 依赖 |
+| --- | --- | --- |
+| `node probe/probe.mjs` | `probe: llm-retry-guard 全部通过` | 零依赖，不起 dsh |
+| `npm run probe` / `census` / `replay` | 同上（等价入口） | 同上 |
+| `node probe/census.mjs` | 见下「数据基线」的普查块（不带 schema 时 `unterminated` 记 8、`notSalvaged` 记 11） | 只读 journal + `zstd` |
+| `node probe/census.mjs --schemas <schema表>` | 多出 `schemaChecked` / `schemaPassed` / `schemaRejected` | 另需 schema 表（格式 `[[工具名, schema], …]`） |
+| `node probe/replay.mjs` | `全部通过（修补 207/207，已知未修 13 个按设计放行）` | 需要本机 dsh checkout，找不到**报错退出**，不假装通过 |
+| `dsh --profile web --dump-config \| grep -A2 'id: llm-retry-guard'` | `- id:` + `name:` 两行 | 需要可写的 profile |
+| `cat ~/.dsh/storages/llm-retry-guard.mount` | 一行 JSON，`at` 是刚才 | 配了 `mountFile` |
+| `grep '"outcome":"salvaged"' <台账>` | 有行 = 修补层真干过活 | 配了 `decisionFile` |
+
+探针覆盖（`probe/probe.mjs` 单个文件 **270 条断言**，16 个小节，分项之和 = 270）：
+
+| 段 | 覆盖点 | 断言数 |
+| --- | --- | --- |
+| 一、配置 | 默认值、未知键拒收、非法值（负数/越界/`initialDelayMs > maxDelayMs`）、非法正则、`retryCodes` 去重、`salvage` 布尔校验、导出对象冻结 | 35 |
+| 二、判据 | `MALFORMED_RESPONSE` 按码命中；相邻码与确定性码不命中；三种真实并发文本命中；`404` / `deferred` / `pending` / `context length` / `rate limit` / `502` / `504` 不命中 | 19 |
+| 二续、按码命中 | 只有生效码表里的码才吃按码预算；残留预算键不吃 | 11 |
+| 三、退避 | 单调、封顶、抖动区间、`random` 注入 | 5 |
+| 四、处理器 | `retry` 决策形状、按 `turn:step` 计数与清零、超限回退 | 17 |
+| 四续、等待期 abort | 进来就 abort / 等到一半 abort → 都把决策交回核心 | 1 |
+| 四续二、按码预算 | 400 只试 2 次、并发限流仍用全局 5 次 | 7 |
+| 四续三、默认路径 | 无配置时 `MALFORMED_RESPONSE` 开箱即重试，且补 4 次 | 11 |
+| 五、真实 sleep | 用真计时器验「等到点才返回」与「中途打断立刻返回」 | 4 |
+| 五续、挂载心跳 | 一行 JSON 字段齐全、`false` 关闭、写失败不影响启动 | 13 |
+| 五续二、台账 | `retry` / `budget-exhausted` / `passed-through` 行的字段；写失败仍完成修补 | 15 |
+| 六、修补纯函数 | 真实坏样本判真假、括号类型顺序、悬着反斜杠、纯函数契约（不抛 / 可重放） | 58（含 **21 个「必须拒绝」**） |
+| 七、`llm/stream` 监听 | 正常流逐 chunk 透传；坏采样补**恰好一个** `block-end`；上游抛错原样抛 | 36（含 **10 种「必须放行」**） |
+| 八、真实 cordis 瀑布 | 假 `ctx` 只是契约，这一节拿真 `Context` 复核注册与派发 | 19（找不到 `cordis` 时明说跳过） |
+| 九、`salvaged` 台账 | 修好要能 `grep` 证明；字段齐全；`salvage: false` 不写 | 17 |
+| 九、导出面 | `name` / `apply` / 六个纯函数可导出 | 2 |
+
+探针自己也被变异测过：把关键判据挨个改坏（取最后一个值、去掉 schema 校验、允许空
+`id`、允许两个坏缓冲、`aborted` 也动手、不扣住 `finish`、`salvage: false` 仍挂线、
+不检查污染尾部…），每一种都会让探针失败。
+
+`probe/replay.mjs` 的验收标准：**判据说能修就必须真修好**（恰好一个 `tool-call`、
+`id` / `name` 与流一致、`arguments` 可 `JSON.parse`、必填字段齐、终态 `{kind:'tool-calls'}`、
+该块恰好 1 个 `block-end`）；**判据说不能修就必须一格不动**（终态仍是 `error`）。
+判据不是另写一份，而是直接调 [`index.js`](index.js) 导出的 `salvageToolArguments`。
+
+### 数据基线
+
+2026-11-19 全库复算（`~/.dsh/sessions`，3642 次 `assistant/attempt`）：
 
 ```
-$ node probe/replay.mjs
+$ node probe/census.mjs --schemas <schema表>
+census: attempt 总数 3642，多 attempt 的步 763，含 MALFORMED 的步 41，其中被后续 attempt 救回 0
+{
+  "malformedAttempts": 220,
+  "attemptsWithExactlyOneBadBuffer": 220,
+  "otherBufferShapes": 0,
+  "badBuffers": 220,
+  "salvagedBy": { "glued": 201, "unterminated": 6 },
+  "notSalvaged": 13,
+  "missingId": 0,
+  "missingName": 0,
+  "schemaChecked": true,
+  "schemaPassed": 207,
+  "schemaRejected": 0
+}
+```
+
+| 指标 | 数值 |
+| --- | --- |
+| 含 `MALFORMED_RESPONSE` 的坏 attempt | 220 |
+| 每次坏 attempt 里恰好一个坏缓冲 | 220 / 220 |
+| 两条规则修好并通过 schema | 207（`glued` 201 + `unterminated` 6） |
+| 已知未修（XML 形态） | 13 |
+| 含该码、且**有后续重采样**的步 | 41 |
+| 其中被后续重采样**救回**的 | **0**（治愈率 0/41） |
+| 含该码、但**只跑过一次**（重试层本来也无从救）的步 | 113 |
+
+形态分布，分项之和 = 220：`glued` 201 + `unterminated` 6 + 未修 13。
+坏缓冲最长 6031 字符、最短 18 字符（`MAX_SALVAGE_INPUT` 取 200,000，是实测上限的 33 倍）。
+220 个坏缓冲分布在 16 个工具上，`bash` 占 116 个（53%）。
+
+全链路回放（`node probe/replay.mjs`，220 个真实坏 attempt 逐个走完）：
+
+```
 replay: 220 个真实坏 attempt 走完「插件修补 → 宿主 Accumulator → 宿主 Assembler」
 replay: schema 16/16 个工具用真实校验，其余宽松 {type:object}
 replay: 修补形态 {"trimmed":201,"none":13,"closed":6}
 replay: 已知未修（按边界原样放行，不算回归） 13
 replay: 失败 0
-replay: 全部通过（修补 207/207，已知未修 13 个按设计放行）
 ```
 
-探针覆盖：
+### 台账基线
 
-- **配置**：默认值、未知键拒收、非法值、正则非法、`retryCodes` 去重、`salvage` 布尔校验；
-- **重试判据**：`MALFORMED_RESPONSE` 按码命中；相邻码（`INVALID_RESPONSE`/`STREAM_CLOSED`/
-  `UNSUPPORTED_*`/`ABORTED`/`CONTEXT_WINDOW_EXCEEDED`）不命中；残留预算键不吃；
-  真实三种并发文本命中；`404`/`deferred`/`pending`/`rate limit`/`502`/`504` **不**命中；
-- **退避**：单调、封顶、抖动区间、可中断（进来就 abort / 等待期 abort）；
-- **处理器**：`retry` 决策形状、按 `turn:step` 计数与清零、超限回退；
-- **修补纯函数**：对着**真实坏样本**（逐字节取自 journal）判真假 —— 粘连取第一个值、
-  未闭合补引号补括号（含括号类型顺序、悬着反斜杠）、20 个「应该拒绝」的形状（断在逗号/
-  冒号后、多出右括号、括号对不上、schema 不过、超长输入…）、纯函数契约（不抛、可重放）；
-- **`llm/stream` 监听**：正常流逐 chunk 原样透传；坏采样补**恰好一个** `block-end` 换成
-  `{kind:'tool-calls'}`、前面 chunk 一字不动；10 种「拿不准」全部原样放行
-  （`aborted`、别的码、两个坏缓冲、工具不在表里、缺 id/名、修不回来、没有可补的块、
-  流没 finish、空流）；上游抛错原样抛且已吐出的 chunk 不丢；
-- **台账**：`salvaged` 行的字段、透传不写行、台账写失败仍完成修补；
-- **交叉验证**：把修补结果喂给宿主真实的 `BlockAssembler`，确认 `blocks()` / `finish` /
-  `usage` 都是下游会认的样子（本机找不到 `@deepseek-ai/dsh-llm` 时这一段会明说跳过）。
+台账是**活文件**，跑着的实例每决策一行、只增不减。下面是 **2026-11-19T05:47Z 的快照**
+（`2026-11-14T17:32Z` → `2026-11-19T05:47Z`，385 行），分项之和 = 385：
 
-**探针本身也被变异测过**：把关键判据挨个改坏（取最后一个值、去掉 schema 校验、允许空 id、
-允许两个坏缓冲、`aborted` 也动手、括号全补成 `}`、丢弃长度上限、不扣住 `finish`、
-`salvage:false` 仍挂线、不检查污染尾部），每一种都会让探针失败。
-
-### 装载自证：心跳文件
-
-harness 的 `ctx.logger` 只有内存 exporter（1000 条缓冲，不落盘、不进界面），所以插件自己打日志
-在 GUI 和磁盘上都看不见。改用一行心跳：配置 `mountFile` 后每次 `apply()` 覆写它。
-
-```yaml
-# profile 的 cordis.patch.yml，按 id 覆盖本插件那一行
-- id: llm-retry-guard
-  config:
-    mountFile: /home/dongasai/.dsh/storages/llm-retry-guard.mount
-```
-
-```bash
-cat /home/dongasai/.dsh/storages/llm-retry-guard.mount
-# {"at":"2026-11-11T01:16:58.367Z","pid":1133861,"name":"llm-retry-guard",
-#  "maxRetries":5,"initialDelayMs":3000,"maxDelayMs":60000,"jitterRatio":0.2,
-#  "extraPatterns":0,"retryCodes":["MALFORMED_RESPONSE"],
-#  "maxRetriesByCode":{"MALFORMED_RESPONSE":4}}
-```
-
-时间是刚才、`pid` 是当前 dsh 进程 ⇒ 这一行确实装上了并且跑过 `apply()`。
-文件不存在 ⇒ 没启用/没装进 profile/加载报错。
-
-**心跳只能证明「装上了」，证明不了「重试了」** —— 它只在 `apply()` 时写一次。
-要证明重试，用下面的决策台账。
-
-**改完 `index.js` 必须重启 dsh**：profile 的插件是 `link:` 进来的 ES 模块，Node 会缓存已加载的
-模块实例，光改文件不会让运行中的进程换实现。判据是心跳文件里的 `at` 变新。
-
-真的发生兜底时，日志里每次重试一条（`ctx.logger.warn`，仅在内存；要看就自己挂 exporter）：
-
-```
-llm-retry-guard: provider "opendisign" 第 1/4 次兜底重试（3000ms 后重发）：Tool call "bash": Unexpected non-whitespace character after JSON at position 165
-```
-
-### 行为证据一：决策台账（最直接）
-
-配置 `decisionFile` 后，每次决策追加一行 NDJSON：
-
-```bash
-tail -3 /home/dongasai/.dsh/storages/llm-retry-guard.decisions.jsonl
-# {"at":"2026-11-12T04:59:00.593Z","pid":78871,"turn":1,"step":7,"provider":"opendisign",
-#  "code":"MALFORMED_RESPONSE","outcome":"retry","attempt":1,"budget":4,"delayMs":3000,...}
-# {... "outcome":"retry","attempt":2,"budget":4,"delayMs":6000,...}
-# {... "outcome":"budget-exhausted","attempt":2,"budget":4,...}
-```
-
-四种 `outcome` 的含义：
-
-| outcome | 含义 | 下一步看什么 |
+| outcome | 行数 | 分项（按码 / 按规则） |
 | --- | --- | --- |
-| `retry` | 判定命中，退避后重发本步 | 记下 `attempt`/`budget`/`delayMs` |
-| `budget-exhausted` | 命中但预算用完，交回核心失败 | 提高 `maxRetriesByCode` 或查上游 |
-| `passed-through` | 判据不命中（码/文本都不匹配） | `code` 是什么，要不要加进 `retryCodes` |
-| `skipped-aborted` | 用户取消，主动不重试 | 正常，不用管 |
-| `salvaged` | **就地修补救活了**，没走重试 | 看 `tool`/`rule`/`droppedValues`/`argumentsBytes` |
+| `retry` | 89 | `MALFORMED_RESPONSE` 85、`INVALID_REQUEST` 4 |
+| `budget-exhausted` | 5 | `MALFORMED_RESPONSE` 3、`INVALID_REQUEST` 2 |
+| `passed-through` | 241 | `TIMEOUT` 162、`SERVER` 49、`TRANSPORT` 29、`PI_AI_ERROR` 1 |
+| `salvaged` | 50 | `glued` 41、`unterminated` 9 |
+| `skipped-aborted` | 0 | 这期间没有在等待期被取消 |
 
-`salvaged` 行是唯一能证明修补层真干活了的记录（这一层在 `llm/stream`，拿不到 `turn`/`step`，
-所以只记 `provider`/`model`/`tool`/`index`/`rule`，靠 `at` 时间戳与 journal 对齐）：
+89 行 `retry` 落在 55 个 `pid|turn:step` 上（52 个不同 `turn:step`），`attempt` 分布
+1 次 58 行、2 次 16 行、3 次 9 行、4 次 6 行；`delayMs` 实测 2458–28692ms，
+与「3s 起、每次翻倍、24s 封顶、±20% 抖动」一致。
 
-```bash
-grep '"outcome":"salvaged"' /home/dongasai/.dsh/storages/llm-retry-guard.decisions.jsonl | tail -2
-# {"at":"2026-11-18T…","pid":4356,"provider":"opendisign","model":"deepseek-v4.1-flash-eco",
-#  "code":"MALFORMED_RESPONSE","outcome":"salvaged","tool":"mcp__emlog__get_comments","index":2,
-#  "rule":"glued","droppedValues":1,"argumentsBytes":9,"message":"Tool call … position 9 …"}
-```
+241 行 `passed-through` 说明「判据刻意不碰 `rate limit` / `5xx` / `timeout`」
+不是纸面规则；50 行 `salvaged` 说明修补层在生产里确实动过手（覆盖 9 个工具，
+最大一次 1500 字节）。
 
-**没有台账行** = 根本没进这个钩子（插件没装/不是这一步的错误）。
-这正好区分了「没重试」与「用满预算仍失败」—— 两者在界面上都是「爆一次错误然后整轮失败」。
+### 界面侧清单
 
-### 行为证据二：journal
+本插件没有任何界面元素，所以这一层勾的是「行为在 Web 里是不是对」：
 
-兜底重试不改核心事件流，所以「几次失败的 `assistant/attempt` 之后同一 turn 继续跑」也是它生效的证据：
+- [ ] 重启 dsh 后 `cat` 心跳，`at` 变新、`pid` 等于当前进程号。
+- [ ] 侧栏**插件**页能看到本插件卡片，开关是「已启用」。
+- [ ] 插件详情里的长描述来自本文件（未声明 `meta.detail` 时回落到目录里的 README）。
+- [ ] **设置 → 内置插件**清单里找不到本插件（该页只负责查看与状态，不负责装）。
+- [ ] 界面上没有新增面板、按钮、设置页（本插件零 UI）。
+- [ ] 触发一次粘连型坏采样：界面**不再**弹 `Unexpected non-whitespace character…`，
+      工具直接按修好的参数执行。
+- [ ] 该次之后台账出现 `salvaged` 行，`tool` 与刚才调用的工具一致。
+- [ ] `droppedValues: 1` 时，确认第二个被丢的值确实来自另一次/另一个工具调用。
+- [ ] `rule: "unterminated"` 的样本：执行结果里的参数与模型写的内容一致（只补了收尾）。
+- [ ] 撞到 13 个 XML 形态之一：仍然失败，且台账里是 `retry` / `budget-exhausted`
+      —— 这是已知边界，不是回归。
+- [ ] 在等待期点**停止**：界面立刻结束，台账出现 `skipped-aborted`（或没有新的
+      `retry` 行），不会在后台继续重发。
+- [ ] 关掉插件（插件页开关）+ 重启：同样的坏采样恢复成「一次错误 + 整轮失败」。
+- [ ] 配 `salvage: false` + 重启：`salvaged` 行消失，坏采样退回 `retry` 行。
+- [ ] `salvage: false` 下工具参数错误由工具自己报（可恢复的 `toolErrorResult`），
+      整轮不再直接死。
+- [ ] 暗色/亮色主题切换：无任何变化（零 UI 元素）。
+- [ ] 两个 dsh 实例并发时，各自的 `mountFile` 在各自 profile 里，`pid` 不串。
 
-```bash
-zstd -dc ~/.dsh/sessions/<workspace>/<session>/session.v4.jsonl.zstd \
-  | grep -c '"type":"assistant/attempt"'     # 失败 attempt 条数应大于 1
-```
+## 已知边界
 
-判这次是不是被本插件救的：`assistant/attempt` 条数 > 1，且 `turn/end` 的 `reason.kind` 不是 `error`。
-失败的 attempt 里 `failure.code` 会是要接的那个码（如 `MALFORMED_RESPONSE`）。
+1. **13 个 XML 形态未修**。模型先写 `{"id": 20`，中途改用
+   `</parameter><parameter name="title">…`。原因：反解需要处理转义、嵌套、半截标签、
+   属性语法四种东西，任何一处判错都会**造出一个假参数**并让工具按错的参数执行。
+   代价：这 13 个（占 220 的 6%）只能走重试，而重试实测治愈率 0/41，等于必败。
+   另有两个形状可修但被 schema 拒（`id` 写成字符串、缺必填 `title`），同样按设计放行。
+2. **重试对 `MALFORMED_RESPONSE` 基本无用**。原因：它是确定性的 —— 同一条请求、
+   同一份工具表，模型会用同样方式再粘一次。代价：默认 4 次意味着失败时要白等
+   36–54s，只有修补层能真正救回。
+3. **刻意不碰 `RATE_LIMIT` / `429` / `5xx` / `TIMEOUT`**。原因：这些已由
+   `dsh-llm-retry` 花 provider 自己配的预算（默认 5 次、10s 封顶；本机 qoder 那行
+   配到 20 次、220s 封顶）。代价：这类失败本插件完全不兜底，想追加只能改
+   `dsh-llm-retry` 的配置或往 `retryCodes` 里点名。
+4. **`INVALID_REQUEST` 不是默认项**。原因：400 多数是结构性的（请求体里有网关不认的
+   东西），重发还是同一个 400；且该码也覆盖 `payload too large` / `413`。代价：显式点名
+   后，超大请求体会被无用地试 2 次（约 9s）再照原样失败。
+5. **放行即等价于不装**：修补只在「确认坏了且修得好」时动手。代价：判据保守，
+   有些形状（断在逗号/冒号后、多坏缓冲）明明还有信息也不修，宁可交给重试。
+6. **只处理「恰好一个坏缓冲」**。原因：多于一个时无法确定补哪块，硬修会造出重复调用。
+   代价：这类样本直接放行；协议侧实测 220/220 都是 1 个，所以代价目前是 0。
+7. **修补输入上限 200,000 字符**。原因：挡住异常长输入 + 无界扫描。代价：超限一律不修
+   （实测最长 6031 字符，余量 33 倍）。
+8. **计数在内存，按 `turn:step` 清零，不跨进程持久化**。原因：单次重试最长 60s，
+   持久化没有收益。代价：重启后同一 step 的已用次数从 0 重新算。
+9. **依赖上游实现细节**：`BlockAssembler` 会用累积 delta 现场拼没有 `block-end` 的块、
+   `finish` 永远是最后一个 chunk、坏缓冲恰好一个。原因：这三条是从协议实测出来的，
+   不是猜的。代价：上游若改成「不发 `finish` 就结束」或「多个坏缓冲」，这一层会退化成
+   原样放行（不会更糟，但也不再救活）。
+10. **自证只有文件**。原因：`ctx.logger` 在本 harness 里只有内存 exporter
+    （1000 条缓冲、不落盘、不进界面），所以 `warn` 在 GUI 和磁盘上都看不到。
+    代价：不配 `mountFile` / `decisionFile` 就没有任何本机证据，只能数 journal 里的
+    `assistant/attempt`。
+11. **写证据失败静默**：`appendDecision` / `writeMountHeartbeat` 的异常被吞掉。
+    原因：审计通道不能反过来搞挂主路径。代价：磁盘满/权限错时少一条证据，且没有提示。
+12. **没有 HMR 时改代码必须重启**。原因：profile 插件是 `link:` 的 ES 模块，
+    Node 缓存模块实例。代价：改 [`index.js`](index.js) 后不重启，跑的还是旧实现，
+    只能靠心跳 `at` 是否变新来分辨。
 
-注意两个容易误判的点：
+## 相关文件
 
-- **`llm/retry` 事件数是 0 不代表没重试。** 那是内置 `dsh-llm-retry` 的事件，它不认识
-  `MALFORMED_RESPONSE`；本插件走 `agent/request-error` 返回 `{kind:'retry'}`，不写任何 journal 事件。
-- **看 attempt 的间隔也能印证**：3s→6s 退避（±20% 抖动）+ 一次采样耗时，实测间隔 6.8–10.2s。
-
-### 实测基线一：早期样本（2026-11-12，预算仍是 2 次时）
-
-| turn/step | 采样序列 | 结果 |
+| 文件 | 关系 | 什么时候打开 |
 | --- | --- | --- |
-| 1/6 | 失败 → 失败 → **成功** | 用到第 2 次重试才救回 |
-| 1/7 | 失败 → 失败 → 失败 | 用满 2 次，整轮失败 |
-| 2/5 | 失败 → **成功** | 第 1 次重试就救回 |
-| 2/9 | 失败 → 失败 → 失败 | 用满 2 次，整轮失败 |
-
-当时 4 个命中 step 救回 2 个，于是把默认预算从 2 提到 4。**这份样本后来被证伪了**：
-同一会话里成功的那些 step 之后又出现了同码失败（详见基线二）。
-
-### 实测基线二：全量普查（2026-11-18，`~/.dsh/sessions` 全库）
-
-把所有 `assistant/attempt` 拉出来按 `turn:step` 分组后重算：
-
-```bash
-# 复算脚本（无依赖，直接在仓库根跑）
-node probe/census.mjs
-# attempt 总数 3604，多 attempt 的步 754，含 MALFORMED 的步 41，其中被后续 attempt 救回 0
-```
-
-| 指标 | 数值 |
-| --- | --- |
-| attempt 总数 | 3604 |
-| 同一步有多次 attempt 的步 | 754 |
-| 含 `MALFORMED_RESPONSE` 的步 | 41 |
-| 其中被后续重采样**救回**的 | **0** |
-
-**治愈率 0/41**。所以「多试几次总能碰上好的」这个假设不成立 —— 这个码是确定性的：
-同一条请求 + 同一份工具表，模型会用同样的方式把参数再粘一次。
-
-同一份普查还给出了坏缓冲的**形态分布**（220 个里 207 个落进两条可修规则，13 个是已知未修的 XML 形态）：
-
-| 形态 | 个数 | 规则 |
-| --- | --- | --- |
-| 两个完整 JSON 值粘连（`{"id":1}{"count":5}`） | 201 | 取第一个值 → 201/201 过 schema |
-| 尾部没闭合（模型把 `</…>`、DSML 残片写进参数） | 6 | 尾部补引号 + 按括号类型补右括号 → 6/6 过 schema |
-| JSON 中途切成 XML 参数语法（`{"id": 20</parameter><parameter …`） | 13 | **未修**（已知缺口，见下） |
-| 修不了（断在逗号/冒号后、括号对不上、缺 id/工具名、坏缓冲≥2） | 0（本批） | 原样放行 → 走重试 |
-
-「把两个粘连的值**合并**」这个更激进的规则也实测过：能比「只取第一个值」多救 **0** 个，
-所以没有采用 —— 合并只会增加污染风险（第二个值常常来自**另一个工具**，属于跨工具污染）。
-
-结论：这个失败**不是靠重试解决的**，是靠修补解决的。重试保留作后备。
-
-### 已知未修：JSON 中途切成 XML 参数语法
-
-220 个坏缓冲里有 **13 个**是这种形状 —— 模型先按 JSON 写了个开头，中途改用 XML 标签：
-
-```
-{"id": 20</parameter>
-<parameter name="title">[亞洲] 菜那セシル…
-```
-
-完整样本里能看到 5 种子形态：`<parameter>` 与 `</parameter>` 配对但不闭合 JSON、
-`</parameter>` 前面没有起始标签、夹 `DSML` 残片、`{"id">20` 这种键就被写坏、
-以及 XML 里套 JSON 引号（`string="true"` + 转义引号）。
-
-**为什么不修**：要修就得把模型的 XML 参数列表反解成对象，涉及转义、嵌套、
-半截标签、属性语法四种东西，任何一处判错都会**造出一个假参数**并让工具按错的参数执行 ——
-比失败重试更糟。它占 220 个里的 6%，先明确留作已知缺口。
-
-处理方式：按第三条边界**原样放行**，交回 `agent/request-error` 的重试（4 次预算）。
-要修这一族，先得有独立测量（像 `probe/replay.mjs` 那样的全链路回放）证明
-「反解后 100% 过 schema」，而不是先上线再看。
-
-## 排错
-
-| 现象 | 先看 |
-| --- | --- |
-| 完全不重试 | 先看 `mountFile` 心跳文件在不在、时间是不是刚才；不在就是这一行没启用/没装进 profile。在但没台账行 = 进了钩子但判据不命中 |
-| 改了代码没变化 | 心跳 `at` 没变新 = 进程还在跑旧模块；重启 dsh |
-| `MALFORMED_RESPONSE` 还是整轮失败 | 先查台账有没有 `salvaged` 行：有 = 修补救活了但工具自己报错（那是工具的事）；只有 `retry`/`budget-exhausted` = 修补层判「修不了」已原样放行，看失败文本里的形状是不是断在逗号/冒号后、或坏缓冲不止一个 |
-| 修补了但结果不对 | 台账 `rule`/`droppedValues`：`glued` 会丢掉粘连的第二个值（它常来自另一个工具）；`tool` 字段能确认是哪个工具的参数被修了 |
-| 报错 `Unexpected non-whitespace character after JSON at position N` | 先看 `Received arguments` 是不是「两个完整 JSON 值粘连」（`...}{...`）。是 → 规则一命中，`position N` 正好是第一个值的结尾；否 → 看 `position N` 处的字符，断在逗号/冒号/XML 标签就是不修的形状 |
-| 重试了但还失败 | 是不是撞了别的终态错误（`404`/`invalid request`/`context length`），日志里 `failure.code` 是什么 |
-| 等太久 | `maxRetries` 与 `maxDelayMs`；文本路 5 次 × 60s 最坏约 3 分钟 |
-| 明明 `rate limit` 却没进本插件 | 正常：那是 `dsh-llm-retry` 的活，看它的 `llm/retry` 事件 |
-
-## 文件地图
-
-| 文件 | 内容 |
-| --- | --- |
-| [index.js](index.js) | 全部实现：配置校验、判据、退避、`agent/request-error` 处理器、`llm/stream` 修补层（文件头写为什么） |
-| [cordis.patch.yml](cordis.patch.yml) | 生效行 + 带注释的配置样例 |
-| [probe/probe.mjs](probe/probe.mjs) | 回归探针（`node probe/probe.mjs`）：真实坏样本 + `llm/stream` 透传/修补 + 台账 |
-| [probe/census.mjs](probe/census.mjs) | 取证脚本（`node probe/census.mjs`）：全库扫坏缓冲、算重试治愈率、按形状分类 |
-| [probe/replay.mjs](probe/replay.mjs) | 全链路回放（`node probe/replay.mjs`）：真实坏样本 → 真瀑布 → 宿主组装器 |
-| package.json | 包名、`dsh.bundle.patch` 声明 |
-
-## 上游
-
-三处根因都在上游，本插件是本地兜底，对上游而言仍是可修的 bug：
-
-1. `@deepseek-ai/dsh-llm-pi-ai` 的 `toStreamChunks` 在 `toolcall_end` 发现
-   `argumentsError` 时**不发 `block-end`、只抛 `MALFORMED_RESPONSE`**。参数文本其实
-   已经在流里一段段吐完了（`toolcall_delta` 全部到达），所以这一层的信息并没有丢 ——
-   真正缺的是「谁负责把这段坏文本收尾」。上游的合理修法是：要么在抛出前尝试收尾
-   （把问题显式化），要么把「参数坏但流完整」与「流本身坏了」分成两个码。
-2. 同一个 `toStreamChunks` 的失败**没有进入任何默认重试表**：该码与
-   `INVALID_REQUEST`（请求体问题）语义完全不同，却被当成不可重试的确定性失败。
-3. `classifyPiAiError` 漏了并发限流这一类措辞（`0.2.2-alpha.2` 仍未覆盖，已核对）。
+| [`index.js`](index.js) | 全部实现 + 为什么（前 138 行文件头） | 想改判据、查某个数字怎么来的、看被否掉的方案 |
+| [`cordis.patch.yml`](cordis.patch.yml) | 装配行（id `llm-retry-guard`）+ 配置样例注释 | 想知道默认配置长什么样、想抄一份 config |
+| [`probe/probe.mjs`](probe/probe.mjs) | 回归探针，270 条断言 | 改完判据先跑它；想加一个新形状的样本 |
+| [`probe/census.mjs`](probe/census.mjs) | 形态普查 / 治愈率复算 | 怀疑数字过期、想重算 220 与 0/41 |
+| [`probe/replay.mjs`](probe/replay.mjs) | 全链路回放（220 个真实样本） | 改修补规则后，证明「说能修的真的修好了」 |
+| [`package.json`](package.json) | 包名、`exports`、`dsh.bundle.patch`、`scripts` | 换版本号、加脚本、看 `files` 白名单 |
+| [AGENTS.md](AGENTS.md) | 给 agent 的约束 | 让 agent 改这个仓库之前 |
+| [LICENSE](LICENSE) | MIT | 分发前确认许可 |
 
 ## 仓库
 
-<https://github.com/dongasai/dsh-llm-retry-guard>（MIT）
+<https://github.com/dongasai/dsh-llm-retry-guard>（MIT，`private: true`，未发 npm）
 
 ```bash
 git clone https://github.com/dongasai/dsh-llm-retry-guard.git
 cd dsh-llm-retry-guard
-node probe/probe.mjs      # 零依赖，不用装任何东西
-node probe/replay.mjs     # 需要本机有 dsh checkout
+node probe/probe.mjs      # 零依赖，不用装任何东西，270 条断言
+node probe/replay.mjs     # 需要本机有 dsh checkout，否则非零退出
 ```
