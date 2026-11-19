@@ -583,6 +583,14 @@ const J = (value) => JSON.stringify(value);
 		source: 'call_00_ro1zt6fxwhqvr6m1t9pdoncc',
 		args: '{"id": 4, "title": "NewAPI 文档站 Logo（图片本地化测试）", "content": "<p>测试 emlog 图片本地化：图片先下载到本地，再通过 emlog 上传接口落到站点自己的 uploadfile 目录，正文引用站内地址，不远程外链。</p>\\n<p><img src=\\"http://192.168.0.10:8080/content/uploadfile/202611/10fd1794926953.png\\" alt=\\"NewAPI logo\\" width=\\"512\\" height=\\"512\\" /></p>\\n<p>原图地址：https://docs.newapi.pro/assets/logo.png</p>\\n<p>图片来源：NewAPI 官方文档站资源，512×512 PNG（RGBA）。</p>", "excerpt": "emlog 图片本地化测试：NewAPI 文档站 logo，下载到本地后上传至站点 uploadfile 目录，正文使用站内地址。</excerpt>\\n<tags>测试,图片本地化,emlog</tags>\\n</mcp__emlog__update_article>',
 	};
+	// 用户线上报的 pwsh 粘连样本（2026-11-19，position 256 = 第一个完整值的结尾）。
+	// schema 逐字取自 dsh-tool-pwsh 的注册代码（required 是 command + description 两个键）。
+	const PWSH = {
+		tool: 'pwsh',
+		schema: {"type":"object","properties":{"description":{"type":"string","required":true},"command":{"type":"string","required":true},"timeoutMs":{"type":"number"},"workdir":{"type":"string"},"run_in_background":{"type":"boolean"}},"required":["command","description"]},
+		source: 'call_00_gb54936',
+		args: '{"command": "$gb=[System.Text.Encoding]::GetEncoding(54936); $s=$gb.GetString([System.IO.File]::ReadAllBytes(\'local_docs\\\\DEV.s.md\')); $i=$s.LastIndexOf(\'2026-11-19 10:50\'); $s.Substring($i-40, 260)", "description": "Verify appended entry header readable"}{"command": "git status --short; echo \'--- diff stat ---\'; git diff --stat", "description": "Check git status for this batch"}',
+	};
 	// 用户线上报的那个 grep 粘连样本（2026-11-19，position 47 = 第一个完整值的结尾）。
 	// 两个值都是同一个工具的参数，只是搜的目录不同（app / config）——
 	// 这正是「同一工具被并发调了两次、参数被拼进同一段文本」的样子。
@@ -636,6 +644,17 @@ const J = (value) => JSON.stringify(value);
 		// 报错位置就是第一个值的结尾，修补结果必须正好是那一段（不许多一个字节）
 		assert.equal(grep.arguments.length, 47, `报错 position 47 就是第一个值的长度，实际 ${grep.arguments.length}`);
 		assert.equal(grep.arguments, GREP.args.slice(0, 47), '修补结果 = 报错位置之前的那一段原文');
+
+		// 同一波线上报的 pwsh 一例：两个都是完整的 pwsh 调用，position 256 = 第一个值的长度
+		const pwsh = salvageToolArguments(PWSH.args, PWSH.schema);
+		assert.ok(pwsh, '用户线上报的 pwsh 粘连样本必须能修');
+		assert.equal(pwsh.rule, 'glued');
+		assert.equal(pwsh.droppedValues, 1, '后一个完整的 pwsh 调用被丢掉（下一步模型会自己重发）');
+		assert.equal(pwsh.arguments.length, 256, `报错 position 256 就是第一个值的长度，实际 ${pwsh.arguments.length}`);
+		assert.equal(pwsh.arguments, PWSH.args.slice(0, 256), '修补结果 = 报错位置之前的那一段原文');
+		assert.deepEqual(pwsh.value, JSON.parse(PWSH.args.slice(0, 256)), '留下的是「验证表头」那条命令');
+		assert.ok(pwsh.value.command.startsWith('$gb=[System.Text.Encoding]::GetEncoding(54936)'), '第一条命令原样不动');
+		assert.ok(!pwsh.value.command.includes('git status'), '第二条命令一个字节都不许漏进来');
 	}
 
 	// ── 规则二：未闭合（6/220 个）→ 只在尾部补引号补括号 ────────────────────
@@ -911,6 +930,35 @@ const J = (value) => JSON.stringify(value);
 			assert.deepEqual(JSON.parse(call.arguments), { pattern: 'campus|yq-tabs|院区', path: 'app' });
 			assert.deepEqual(assembler.finish, { kind: 'tool-calls' }, '组装器看到的终态必须是正常结束');
 		}
+	}
+
+	// 同一波线上报的 pwsh 一例，也走完整条链路
+	{
+		const PWSH_FIXTURE = {
+			tool: 'pwsh',
+			schema: {"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command","description"]},
+			source: 'call_00_gb54936e2e',
+			args: '{"command": "$gb=[System.Text.Encoding]::GetEncoding(54936); $s=$gb.GetString([System.IO.File]::ReadAllBytes(\'local_docs\\\\DEV.s.md\')); $i=$s.LastIndexOf(\'2026-11-19 10:50\'); $s.Substring($i-40, 260)", "description": "Verify appended entry header readable"}{"command": "git status --short; echo \'--- diff stat ---\'; git diff --stat", "description": "Check git status for this batch"}',
+		};
+		const { ctx, handlers, warns } = makeContext();
+		apply(ctx, {});
+		const input = [
+			{ type: 'block-start', index: 0, blockType: 'tool-call' },
+			{ type: 'tool-call-delta', index: 0, id: PWSH_FIXTURE.source, name: 'pwsh', argumentsDelta: PWSH_FIXTURE.args },
+			...usagePart,
+			{ type: 'finish', reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'Tool call "pwsh": Unexpected non-whitespace character after JSON at position 256 (line 1 column 257)' } } },
+		];
+		const output = await drive(
+			handlers.get('llm/stream'),
+			input,
+			{ tools: [{ name: 'pwsh', description: '', parameters: PWSH_FIXTURE.schema }] },
+		);
+		const close = output.find((chunk) => chunk.type === 'block-end');
+		assert.ok(close, 'pwsh 这例必须补出 block-end');
+		assert.equal(close.block.arguments.length, 256, '补出来的参数正好是报错位置 256 之前那一段');
+		assert.deepEqual(JSON.parse(close.block.arguments), JSON.parse(PWSH_FIXTURE.args.slice(0, 256)), '补出来的是一条完整的「验证表头」调用');
+		assert.deepEqual(output.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+		assert.equal(warns.length, 1);
 	}
 
 	// 各种「拿不准」都必须原样放行（交回重试）
