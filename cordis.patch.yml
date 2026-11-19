@@ -1,0 +1,71 @@
+# 兜底重试 + 就地修补（@dongasai/dsh-llm-retry-guard）
+#
+# 两层，各管一件事：
+#
+# 0) 就地修补（llm/stream，默认已开，config.salvage）
+#      采样把工具参数写成坏 JSON 时，适配器在流尾抛 MALFORMED_RESPONSE：
+#        Tool call "mcp__emlog__get_comments": Unexpected non-whitespace character
+#        after JSON at position 9 (line 1 column 10)
+#        Received arguments: {"id": 1}{"count": 5}
+#      坏参数多数**可修**（全量普查 220 个里 207 个落进两条规则）：粘连就取第一个
+#      完整 JSON 值，没闭合就在尾部补引号补括号；修完还要求过该工具的 schema。
+#      剩下 13 个是「JSON 中途切成 XML 参数语法」，明确不修（反解风险高于收益），
+#      按边界原样放行交回重试。
+#      修好就补一个 block-end 把这次调用救活，不重试、不等待。
+#      修不好（断在逗号/冒号后、括号对不上、缺 id/工具名、坏缓冲≥2）一律原样放行。
+#
+# 1) 按失败码重试：MALFORMED_RESPONSE（默认已开）
+#      该码不在 dsh-llm-retry 的 retryableCodes
+#      （EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT）里，于是整轮直接失败、
+#      一次都不重试。本层补 4 次（3s→6s→12s→24s，约 45s）作**后备**：
+#      全量普查（2026-11-18，3449 次 attempt / 40 个含该码的步）显示这个码的重试
+#      治愈率是 0/41 —— 它是确定性的（同请求同工具表，模型会用同样方式再粘一次），
+#      所以主力是上面的修补层，重试只兜「修补层没救到、而这次恰好是毛刺」的情况。
+#
+# 2) 按文本重试：并发/过载措辞（默认已开）
+#      上游网关把并发超限报成一句纯文本：
+#        Concurrency limit exceeded for user, please retry later
+#      该句一个归类关键词都不中 → PI_AI_ERROR → 同上不重试。
+#      内置词表认这类措辞，最多 5 次，3s 起步、60s 封顶、±20% 抖动。
+#
+# 为什么是插件：改 node_modules 里的分类器会被 dsh 升级覆盖（跑在 ~/.npm/_npx/<hash>/）。
+# agent loop 在失败处派发 agent/request-error 瀑布，payload 带完整 failure，
+# 返回 { kind: 'retry' } 即重试本步 —— 这是公开扩展点，本包住在 profile 里，升级不动它。
+#
+# 与 dsh-llm-retry 的分工：本包刻意不碰 rate limit / 429 / 5xx / timeout，
+# 那些仍由 dsh-llm-retry 按 provider 配置的 maxRetries 花预算，避免两层叠加突破预算。
+#
+# 顺序无关：dsh-llm-retry 在码不在表里时 return next()，本包在内层或外层都能生效。
+- insert:
+    - id: llm-retry-guard
+      name: '@dongasai/dsh-llm-retry-guard'
+      # 默认即默认路径：MALFORMED_RESPONSE 补 4 次 + 并发/过载文本补 5 次。
+      # 需要时按下面的形状放开（配置项全部有默认值，写哪项覆盖哪项）：
+      #
+      # config:
+      #   # 就地修补：坏采样的工具参数能修好时直接补 block-end 救活本步，不重试。
+      #   # 关掉它（false）就只剩重试层 —— 但实测重试治愈率 0/41，关掉等于放弃这条链路。
+      #   salvage: true
+      #   maxRetries: 5
+      #   initialDelayMs: 3000
+      #   maxDelayMs: 60000
+      #   jitterRatio: 0.2
+      #   # 追加文本模式（正则源码，叠加在内置词表之上），例如某网关自造措辞：
+      #   extraPatterns:
+      #     - 'gateway busy, retry'
+      #   # 追加按失败码兜底。内置已含 MALFORMED_RESPONSE；想连其它瞬态码一起接就写在这里。
+      #   # 注意：ABORTED / UNSUPPORTED_* / CONTEXT_WINDOW_EXCEEDED 这类确定性失败不要填，
+      #   # 只会把一次失败拖成几次失败。
+      #   retryCodes:
+      #     - STREAM_CLOSED
+      #   # 按码覆盖预算（只能更保守）：MALFORMED_RESPONSE 默认 4；想更耐心可以调到这里上限
+      #   maxRetriesByCode:
+      #     MALFORMED_RESPONSE: 5
+      #   # 挂载心跳：harness 的 ctx.logger 只有内存 exporter、不落盘，
+      #   # 配了这个路径就每次 apply() 覆写一行 JSON，用来证明「这一行真的挂上了」。
+      #   mountFile: /home/dongasai/.dsh/storages/llm-retry-guard.mount
+      #   # 决策台账：每次决策追加一行 NDJSON。用来回答「到底重试了没有」——
+      #   # 心跳只能证明装上，证明不了重试；journal 在预算耗尽时也看不出区别。
+      #   # 修补成功会写 outcome:"salvaged"（带 tool/rule/droppedValues/argumentsBytes），
+      #   # 那是唯一能证明修补层真干活的记录（心跳里的 salvage 字段只表示这一层是开的）。
+      #   decisionFile: /home/dongasai/.dsh/storages/llm-retry-guard.decisions.jsonl

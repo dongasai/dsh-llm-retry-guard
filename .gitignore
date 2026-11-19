@@ -1,0 +1,13 @@
+# 依赖与安装产物（本仓库的插件以 link / 本地路径方式安装，不提交依赖）
+node_modules/
+package-lock.json
+pnpm-lock.yaml
+
+# 取证用的临时产物：形态普查重跑脚本（probe/census.mjs、probe/replay.mjs）会自己重新生成，
+# 不需要把中间数据提交进来
+.scratch/
+.tmp/
+
+# 编辑器与系统垃圾
+.DS_Store
+*.log
