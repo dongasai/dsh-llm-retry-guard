@@ -3,7 +3,7 @@
  *
  * **兜底重试：给「本会终止整轮、但其实再试一次就好」的失败补上退避重试。**
  *
- * 本插件接两类上游漏判：
+ * 本插件接三类上游漏判：
  *
  *   1. **按失败码**（内置 `MALFORMED_RESPONSE`）：
  *      适配器在流里直接抛的「这一次采样坏了」，码不在 `dsh-llm-retry` 的
@@ -11,9 +11,16 @@
  *      参数 JSON 粘成一个（`{...}{...}`，解析报
  *      `Unexpected non-whitespace character after JSON`）→ `MALFORMED_RESPONSE`。
  *      这不是请求体的问题，同一条请求重发一次通常就正常。
- *   2. **按文本**（内置并发/过载词表）：网关把并发限流报成一句带不出码的纯文本。
+ *   2. **按文本：并发/过载词表** —— 网关把并发限流报成一句带不出码的纯文本。
+ *   3. **按文本：上游流中断词表**（v0.5.0 新增）—— 传输层把流掐断，适配器
+ *      归不出类、落到兜底码 `PI_AI_ERROR`，而该码同样不在任何默认码表里。
+ *      现场文本：`[code=upstream_stream_interrupted] The response was interrupted.
+ *      Please retry.`（`~/.dsh/sessions/--data2-game-rts-BevyDemo2--/
+ *      session-f20f452c-…`，provider `newapi-wending`，台账 `passed-through`、
+ *      `attempt:0`、journal 里该 step 的 `llm/retry` 事件数 = 0）。
  *
- * 两类默认预算都比全局更保守（见「按码预算」），因为重发未必救得回来。
+ * 两类码命中（1）与文本命中（2、3）的默认预算都比全局更保守（见「按码预算」），
+ * 因为重发未必救得回来。
  *
  * 确定性失败（`404`、`UNSUPPORTED_*`、`context length`、`deferred`、`pending`）
  * 一律不碰，保持核心的终态判定。
@@ -37,6 +44,31 @@
  *
  * 并发限流本身是**等一下再来**就好的瞬态错误，语义上等价 429，只是措辞没被覆盖。
  *
+ * ### 一（续）、流中断为什么也落到同一个坑（v0.5.0 补）
+ *
+ * `classifyPiAiError` 的分支顺序是 AUTH → QUOTA → RATE_LIMIT → INVALID_REQUEST →
+ * SERVER(`\b5\d\d\b`) → TIMEOUT → TRANSPORT（关键词是
+ * `stream ended (before|without)` / `network` / `ECONN` / `other side closed` …）。
+ * **没有「流被中断」这一支**，所以下面这些真实文本全部落到兜底 `PI_AI_ERROR`：
+ *
+ *   - `[code=upstream_stream_interrupted] The response was interrupted. Please retry.`
+ *     （newapi-wending，2026-12-07T12:37，turn 5 step 28）
+ *   - `Upstream response stream was interrupted`（agentied）
+ *   - `Upstream HTTP/2 stream failed`（dsh_tool_discovery 会话）
+ *   - `model returned malformed tool_call output; please retry`（tms / agentied）
+ *   - `[code=upstream_error] The request could not be completed.`（opendisign）
+ *
+ * 五条的共同点：都是**上游把连接掐了**、请求体没问题，重发一次就好；而
+ * `PI_AI_ERROR` 不在 `dsh-llm-retry` 的默认 `retryableCodes` 里 → `return next()`
+ * → 整轮失败。实测 census（663 个会话文件、159 次失败）里 `PI_AI_ERROR` 占 23 次，
+ * 台账里全是 `passed-through`。这就是「报错直接停了、一次都没重试」的来源。
+ *
+ * pi-ai 自己其实**有**一套可重试措辞表（`@earendil-works/pi-ai/dist/utils/retry.js`
+ * 的 `RETRYABLE_PROVIDER_ERROR_PATTERN`，含 `stream was interrupted`、
+ * `http/?2 stream failed`、`unable to forward upstream` 等），但 dsh 的适配器
+ * 一次都没调用它（`grep isRetryableAssistantError` 在 `dsh-llm-pi-ai` 里 0 命中）。
+ * 上游这个缺口本插件没法从根上补（见「二」），只能在文本层接住。
+ *
  * ## 二、为什么是插件，而不是改依赖
  *
  * 改 `node_modules` 里的 `classifyPiAiError` 有效但会被升级覆盖（dsh 跑在
@@ -53,10 +85,29 @@
  *   - `rate limit` / `429` / `5xx` / `timeout` 这些已被它归类成
  *     `RATE_LIMIT` / `SERVER` / `TIMEOUT` 并按 provider 配置的 `maxRetries`
  *     （例如 20 次、退避到 220s）花预算；本插件再兜一层会突破预算。
- *   - 本插件只接管它**根本不会碰**的两类：码不在它的 `retryableCodes` 里（如
- *     `MALFORMED_RESPONSE`），或文本里只有并发/过载措辞（归到 `PI_AI_ERROR`）。
+ *   - 本插件只接管它**根本不会碰**的三类：码不在它的 `retryableCodes` 里（如
+ *     `MALFORMED_RESPONSE`），文本里只有并发/过载措辞，或文本里只有流中断措辞
+ *     （后两类都被适配器归到 `PI_AI_ERROR`）。
  *
- * 判定条件不重叠，所以两层不会对同一个失败各退避一次。
+ * 归属靠**两条机制**保证，缺一条就会两层各退避一次：
+ *
+ *   - 码表层面：`shouldRetry` 先问「本次请求生效的 `retryPolicy` 自己会不会重试
+ *     这个码」（`upstreamHandlesCode`）。会 → 直接让路。这条是 2026-12-07 补的，
+ *     起因是台账里有反例：`503 {"message":"system cpu overloaded (…)"}` 的码是
+ *     `SERVER`（在 `dsh-llm-retry` 默认表里），文本里又有 `overloaded`（在本插件
+ *     词表里），于是两层各退避一次、共同啃 provider 的 20 次预算（pid 96162 留下
+ *     两行 `SERVER` `retry`）。光靠「词表里不放 5xx 措辞」挡不住这种交叉。
+ *   - 词表层面：流中断词表**刻意不含**上游已经归好码的措辞（下面这些）。第一层
+ *     已经兜住交叉，这一层是第二道闸，也避免在没拿到 `retryPolicy` 的调用路径上
+ *     重复退避：
+ *
+ *         - `Stream ended without finish_reason` / `terminated: read ECONNRESET` →
+ *           `TRANSPORT`（dsh-llm-retry 的预算）
+ *         - `pi-ai stream idle timeout` → `TIMEOUT`
+ *         - `Streaming response failed: [502]` / `[429]` → `SERVER` / `RATE_LIMIT`
+ *         - `403 … An active subscription is required` → `AUTH`
+ *
+ * 探针第二节把这几条当「必须不命中」逐条钉住。
  *
  * ## 四、顺序无关
  *
@@ -94,7 +145,7 @@
  * 两次工具调用的参数被拼进同一段文本，换一次采样时模型往往会**用同样方式**
  * 再粘一次（同一条请求、同一个 prompt、同样的工具表）。
  *
- * 而多数坏样本本身**可修**。220 个坏缓冲的形态普查（每次坏 attempt 都恰好一个坏缓冲）：
+ * 而多数坏样本本身**可修**。221 个坏缓冲的形态普查（每次坏 attempt 都恰好一个坏缓冲）：
  *
  *   - **201** 个是「两个完整 JSON 值粘连」（`{"id":1}{"count":5}`）：取第一个值
  *     再按该工具的 schema 严格校验，**201/201 全过**。另外核过「把两个值合起来」
@@ -103,20 +154,22 @@
  *   - **6** 个是「字符串被写坏后没闭合」（模型把 `</mcp__emlog__update_article>`、
  *     `<tags>`、DSML 残片写进了参数文本）：只在尾部补引号、按扫描记下的括号
  *     类型补右括号，**6/6 可解析且过 schema**；
- *   - **13** 个是「JSON 中途被换成 XML 参数语法」（模型先写
- *     `{"id": 20`，接着吐 `</parameter><parameter name="title">…`）：
+ *   - **11** 个是「JSON 中途被换成 XML 参数语法」（模型先写
+ *     `{"id": 20`，接着吐 `</parameter><parameter name="title">…` 或 DSML 残片）：
  *     **当前不修**。要修就得把模型的 XML 参数列表反解成对象，涉及转义/嵌套/
- *     半截标签等 5 种子形态，风险远高于收益（占 220 个里的 6%），先明确留作为
+ *     半截标签等 5 种子形态，风险远高于收益（占 221 个里的 5%），先明确留作为
  *     已知缺口，等有独立测量再上（见 README「已知未修」）。
+ *   - **3** 个是「尾部能补成合法 JSON、但缺必填字段」（1 个 `bash` 缺
+ *     `description`、2 个 emlog 工具缺 `title`）：被 schema 拒，按设计放行。
  *
- * 明确**不修**的形状（宁可修不好，也不要修错）：上面那 13 个 XML 形态，以及
+ * 明确**不修**的形状（宁可修不好，也不要修错）：上面那 11 个 XML 形态与 3 个缺字段的，以及
  * 断在逗号/冒号后面、多出右括号、括号类型对不上、第一个值过不了 schema、
  * 没有 id、没有工具名、坏缓冲不止一个。这些一律原样放行，交回
  * `agent/request-error` 的重试。
  *
  * 关键约束来自协议本身，不是猜的：
  *
- *   - 每次坏 attempt 里**恰好一个**工具缓冲是坏的（220/220 次都是 `open=1`、
+ *   - 每次坏 attempt 里**恰好一个**工具缓冲是坏的（221/221 次都是 `open=1`、
  *     其余工具的 `block-end` 早已到达），所以修补只需要合成**一个** `block-end`；
  *   - `finish` 永远是最后一个 chunk，错误 `finish` 之后流就结束了；
  *   - `BlockAssembler` 对没 `block-end` 的块会用累积 delta 现场拼
@@ -182,20 +235,36 @@ const DEFAULT_CODE_BUDGETS = Object.freeze({ MALFORMED_RESPONSE: 4 });
 /**
  * 内置的可重试文本表。
  *
- * 全部锚定「并发 / 过载」语义，故意不含 rate limit、429、5xx、timeout、
- * invalid request、context length —— 那些各有归属（dsh-llm-retry 的码表，
- * 或确定性的终态错误）。
+ * 分两族，都只锚定「重发一次就可能成功」的语义，故意不含 rate limit、429、
+ * 5xx、timeout、invalid request、context length —— 那些各有归属
+ * （dsh-llm-retry 的码表，或确定性的终态错误）。
+ *
+ * 族一：并发 / 过载（网关把限流报成一句话）。
+ * 族二：上游流中断（适配器把它归成 `PI_AI_ERROR`，而 `PI_AI_ERROR` 不在任何
+ * 默认码表里 —— 见文件头的根因分析；这几条正则全部对着真实 journal 措辞写的）。
  */
 const DEFAULT_PATTERNS = Object.freeze([
-	// Concurrency limit exceeded for user / for account / per user
+	// 族一：Concurrency limit exceeded for user / for account / per user
 	/\bconcurren(?:cy|t)\b[^\n]{0,40}?\blimit\b/i,
 	/\bconcurrent[\s_-]+(?:requests?|sessions?|jobs?|calls?)\b/i,
 	/\btoo many concurrent\b/i,
 	/\b(?:max(?:imum)?[\s_-]+)?parallel(?:ism)?[\s_-]+limit\b/i,
-	// 过载：网关常见的「模型过载，请稍后」类措辞
+	// 族一：过载 —— 网关常见的「模型过载，请稍后」类措辞
 	/\boverloaded\b/i,
 	/\bserver (?:is )?busy\b/i,
 	/\bqueue (?:is )?full\b/i,
+	// 族二：流中断 —— `[code=upstream_stream_interrupted] The response was interrupted. Please retry.`
+	// （newapi-wending，session-f20f452c，PI_AI_ERROR，0 次重试）
+	/\bstream[\s_-]+(?:was[\s_-]+)?interrupted\b/i,
+	/\bresponse[\s_-]+(?:was[\s_-]+)?interrupted\b/i,
+	// 族二：`Upstream HTTP/2 stream failed`（dsh_tool_discovery，PI_AI_ERROR，0 次重试）
+	/\bhttp\/?2[\s_-]+(?:stream|sse)[\s_-]+(?:fail(?:ed|ure)?|reset|closed|aborted|error)/i,
+	// 族二：`model returned malformed tool_call output; please retry`
+	// （tms / agentied，PI_AI_ERROR，0 次重试 —— 与 MALFORMED_RESPONSE 同因不同码）
+	/\bmalformed[\s_-]+tool[\s_-]?call[\s_-]+output\b/i,
+	// 族二：`[code=upstream_error] The request could not be completed.`
+	// （opendisign，PI_AI_ERROR，0 次重试）
+	/[[]code[=:][\s_-]*upstream[\s_-]*(?:sse[\s_-]*)?(?:stream[\s_-]*interrupted|error)[\]]/i,
 ]);
 
 const MAX_SAFE_DELAY_MS = 60 * 60 * 1000;
@@ -393,18 +462,60 @@ function normalizePatternList(value, field) {
 }
 
 /**
+ * 上游（`@deepseek-ai/dsh-llm-retry`）自己会不会重试这个失败。
+ *
+ * 判据用的是**这一次请求实际生效的** `retryPolicy`（`agent/request-error`
+ * payload 里就带着它），不是猜的默认值：
+ *
+ *   - `mode: 'always'` ⇒ 任何失败它都重试，谁都不许再插一手；
+ *   - `mode: 'normal'` ⇒ 看它的 `retryableCodes` 里有没有这个码。
+ *
+ * 为什么必须问这一句：`503 {"message":"system cpu overloaded (…)"}` 的码是
+ * `SERVER`（`dsh-llm-retry` 的默认表里有），文本里又有 `overloaded`（本插件词表
+ * 里有）。不查归属的话两层各退避一次，provider 的 20 次预算被走成两套 ——
+ * 台账 pid 96162 就有两行这样的 `SERVER` `retry` 作反例。
+ *
+ * `policy` 缺失（provider 没配 `retryPolicy`）时算「无人负责」：那时
+ * `dsh-llm-retry` 拿不到策略，直接 `return next()`，文本命中是唯一的机会。
+ *
+ * @param {{mode?:string,retryableCodes?:readonly string[]}|undefined} policy - 实际生效的 provider 重试策略。
+ * @param {string} code - 失败码。
+ * @returns {boolean} 上游是否已经负责这个失败（负责 ⇒ 本插件让路）。
+ */
+export function upstreamHandlesCode(policy, code) {
+	if (policy === undefined || policy === null || typeof policy !== 'object') return false;
+	if (policy.mode === 'always') return true;
+	if (policy.mode !== 'normal') return false;
+	const codes = policy.retryableCodes;
+	if (!Array.isArray(codes) || codes.length === 0) return false;
+	return code.length > 0 && codes.includes(code);
+}
+
+/**
  * 一次失败该不该由本插件兜底重试。
  *
- * 命中规则：失败码在生效码表里（内置瞬态码 ∪ 使用方点名），**或**文本命中内置/扩展模式。
- * 两者都没有 → 交回 next()（保持核心的终态判定）。
+ * 命中规则，按这个顺序判（顺序本身就是语义）：
+ *
+ *   1. 失败码在生效码表里（内置瞬态码 ∪ 使用方点名）⇒ 重试。显式点名是最强意图，
+ *      连「上游已负责」也盖过 —— 那是使用方自己愿意背的债。
+ *   2. 码不在码表、但**上游策略自己会重试这个码** ⇒ 放行，把预算留给它。
+ *      否则文本命中会让两层对同一个失败各退避一次。`503 system cpu overloaded`
+ *      就是这么被误重试的。
+ *   3. 剩下的才看文本词表（内置两族 ∪ `extraPatterns`）。
+ *
+ * 三条都不成立 → 交回 next()（保持核心的终态判定）。
+ *
  * @param {{code?:string,message?:string}} failure - agent loop 的 failure。
  * @param {{retryCodes:readonly string[],patterns:readonly RegExp[]}} settings - resolveConfig 的结果。
+ * @param {{mode?:string,retryableCodes?:readonly string[]}} [upstreamPolicy] - 本次请求生效的 provider 重试策略。
  * @returns {boolean} 是否兜底重试。
  */
-export function shouldRetry(failure, settings) {
+export function shouldRetry(failure, settings, upstreamPolicy) {
 	if (failure === undefined || failure === null || typeof failure !== 'object') return false;
 	const code = typeof failure.code === 'string' ? failure.code : '';
 	if (code.length > 0 && settings.retryCodes.includes(code)) return true;
+	// 上游已经负责这个码 ⇒ 让路，避免两层叠加突破 provider 预算。
+	if (upstreamHandlesCode(upstreamPolicy, code)) return false;
 	const message = typeof failure.message === 'string' ? failure.message : '';
 	if (message.length === 0) return false;
 	return settings.patterns.some((pattern) => pattern.test(message));
@@ -466,7 +577,7 @@ export function sleep(delayMs, signals) {
 /**
  * 参数修补的输入上限：超过这个长度直接放弃。
  *
- * 修补是在「本来就要死」的路径上做，代价必须可预期。220 个真实样本最长 6031 字符，
+ * 修补是在「本来就要死」的路径上做，代价必须可预期。221 个真实样本最长 6031 字符，
  * 上限给到这个量级的 33 倍已经远超需要，同时挡住「异常长输入 + 无界扫描」。
  */
 const MAX_SALVAGE_INPUT = 200_000;
@@ -671,10 +782,10 @@ function validateAgainstSchema(schema, value, path = '$', depth = 0) {
  * 把一段坏掉的工具参数文本修成一个**过 schema 的 JSON 对象**。
  *
  * 纯函数：不读写外部状态、不抛异常（任何异常都折成 `undefined`），因此可以被
- * 探针直接对着真实坏样本反复跑。两条规则都来自 220 个真实坏缓冲的形态普查
+ * 探针直接对着真实坏样本反复跑。两条规则都来自 221 个真实坏缓冲的形态普查
  * （见模块头「六、为什么还要就地修补」）：
  *
- *   - `unterminated`：结尾停在字符串/容器里（6 个样本，全是 emlog 的长正文
+ *   - `unterminated`：结尾停在字符串/容器里（可修样本里 6 个，全是 emlog 的长正文
  *     被写进了参数文本）→ 补引号补括号；
  *   - `glued`：开头是 ≥2 个**完整** JSON 值（201 个样本）→ 取第一个值。
  *
@@ -726,7 +837,7 @@ function findToolSchema(tools, name) {
 /**
  * 判断这一次坏掉的流能不能就地修补，能就给出要补的那一个 `block-end`。
  *
- * 「恰好一个坏缓冲」不是假设而是约束（220 次实测无例外）：其他工具的
+ * 「恰好一个坏缓冲」不是假设而是约束（221 次实测无例外）：其他工具的
  * `block-end` 早就到了，坏的这一个补一个 close 就齐了。
  *
  * @param {Map<number,{id:string,name:string,args:string}>} buffers - 未闭合的工具缓冲。
@@ -882,7 +993,7 @@ export function apply(ctx, config = {}, internals = {}) {
 	let attempts = 0;
 
 	async function recover(payload, next) {
-		const { turn, step, provider, failure, signal } = payload ?? {};
+		const { turn, step, provider, failure, retryPolicy, signal } = payload ?? {};
 		const code = typeof failure?.code === 'string' ? failure.code : '';
 		const record = (outcome, detail) => {
 			if (settings.decisionFile === undefined) return;
@@ -898,6 +1009,7 @@ export function apply(ctx, config = {}, internals = {}) {
 				budget: detail?.budget,
 				delayMs: detail?.delayMs,
 				aborted: detail?.aborted,
+				upstream: detail?.upstream,
 				message: briefly(failure?.message),
 			});
 		};
@@ -906,10 +1018,10 @@ export function apply(ctx, config = {}, internals = {}) {
 			record('skipped-aborted');
 			return next();
 		}
-		if (!shouldRetry(failure, settings)) {
+		if (!shouldRetry(failure, settings, retryPolicy)) {
 			stepKey = undefined;
 			attempts = 0;
-			record('passed-through');
+			record('passed-through', { upstream: upstreamHandlesCode(retryPolicy, code) });
 			return next();
 		}
 

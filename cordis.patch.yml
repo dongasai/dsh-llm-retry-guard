@@ -7,9 +7,9 @@
 #        Tool call "mcp__emlog__get_comments": Unexpected non-whitespace character
 #        after JSON at position 9 (line 1 column 10)
 #        Received arguments: {"id": 1}{"count": 5}
-#      坏参数多数**可修**（全量普查 220 个里 207 个落进两条规则）：粘连就取第一个
+#      坏参数多数**可修**（2026-12-07 全库普查：221 个里 207 个落进两条规则）：粘连就取第一个
 #      完整 JSON 值，没闭合就在尾部补引号补括号；修完还要求过该工具的 schema。
-#      剩下 13 个是「JSON 中途切成 XML 参数语法」，明确不修（反解风险高于收益），
+#      剩下 14 个里 11 个是「JSON 中途切成 XML 参数语法」、3 个缺必填字段被 schema 拒，都已明确不修，
 #      按边界原样放行交回重试。
 #      修好就补一个 block-end 把这次调用救活，不重试、不等待。
 #      修不好（断在逗号/冒号后、括号对不上、缺 id/工具名、坏缓冲≥2）一律原样放行。
@@ -28,6 +28,23 @@
 #      该句一个归类关键词都不中 → PI_AI_ERROR → 同上不重试。
 #      内置词表认这类措辞，最多 5 次，3s 起步、60s 封顶、±20% 抖动。
 #
+# 3) 按文本重试：上游流中断措辞（v0.5.0 起默认已开）
+#      传输层把流掐断时，适配器的分类器没有「流中断」这一支，落到兜底码 PI_AI_ERROR：
+#        [code=upstream_stream_interrupted] The response was interrupted. Please retry.
+#        Upstream response stream was interrupted
+#        Upstream HTTP/2 stream failed
+#        model returned malformed tool_call output; please retry
+#        [code=upstream_error] The request could not be completed.
+#      这五条逐字取自 ~/.dsh/sessions 的真实 journal，共同点都是「连接被上游掐了、
+#      请求体没问题」，重发一次就好；但 PI_AI_ERROR 不在 dsh-llm-retry 的默认码表里，
+#      不接就只能整轮失败（台账里全是 passed-through、attempt:0）。
+#      内置词表认这类措辞，同样最多 5 次。
+#      刻意不含 TRANSPORT/TIMEOUT/SERVER/AUTH 那一侧已被上游归好码的措辞。
+#      但光靠「词表里少写」挡不住交叉：503 system cpu overloaded 的码是 SERVER
+#      （在 dsh-llm-retry 默认表里），文本里又有 overloaded（在前一族词表里）。
+#      所以判据还会读 payload 里本次生效的 retryPolicy：上游自己会重试这个码
+#      ⇒ 一律让路（always 策略无条件让路）。让路那行台账写 upstream: true。
+#
 # 为什么是插件：改 node_modules 里的分类器会被 dsh 升级覆盖（跑在 ~/.npm/_npx/<hash>/）。
 # agent loop 在失败处派发 agent/request-error 瀑布，payload 带完整 failure，
 # 返回 { kind: 'retry' } 即重试本步 —— 这是公开扩展点，本包住在 profile 里，升级不动它。
@@ -39,7 +56,7 @@
 - insert:
     - id: llm-retry-guard
       name: '@dongasai/dsh-llm-retry-guard'
-      # 默认即默认路径：MALFORMED_RESPONSE 补 4 次 + 并发/过载文本补 5 次。
+      # 默认即默认路径：MALFORMED_RESPONSE 补 4 次 + 文本路（并发/过载、流中断）各补 5 次。
       # 需要时按下面的形状放开（配置项全部有默认值，写哪项覆盖哪项）：
       #
       # config:

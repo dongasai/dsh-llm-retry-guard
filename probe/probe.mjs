@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apply, backoffDelay, name, resolveConfig, retryBudget, salvageToolArguments, shouldRetry } from '../index.js';
+import { apply, backoffDelay, name, resolveConfig, retryBudget, salvageToolArguments, shouldRetry, upstreamHandlesCode } from '../index.js';
 
 /**
  * 拿宿主真实的 BlockAssembler 做交叉验证（不是自说自话的「我 parse 成功了」）。
@@ -50,7 +50,8 @@ const J = (value) => JSON.stringify(value);
 	assert.deepEqual(defaults.maxRetriesByCode, { MALFORMED_RESPONSE: 4 }, '内置瞬态码带 4 次预算（3s→24s 约 45s）');
 	assert.deepEqual(defaults.extraCodes, [], '使用方追加的码单独记');
 	assert.deepEqual(defaults.extraPatterns, []);
-	assert.ok(defaults.patterns.length > 0, '内置词表不应为空');
+	assert.equal(defaults.patterns.length, 12, '内置词表 12 条：7 条并发/过载 + 5 条上游流中断');
+	assert.ok(defaults.patterns.every((p) => p instanceof RegExp && p.flags === 'i'), '每条都应是大小写不敏感的正则');
 
 	assert.throws(() => resolveConfig({ maxRetires: 3 }), /未知配置项 "maxRetires"/);
 	assert.throws(() => resolveConfig({ maxRetries: 1.5 }), /maxRetries/);
@@ -107,6 +108,29 @@ const J = (value) => JSON.stringify(value);
 	assert.equal(hit('Server busy, try again'), true);
 	assert.equal(hit('max parallel limit reached'), true);
 
+	// 族二「上游流中断」：五条全部逐字取自真实 journal，且全部是 PI_AI_ERROR + 0 次重试。
+	// 这些措辞就是 report 里那类「直接停了、没重试」的现场文本。
+	assert.equal(
+		hit('[code=upstream_stream_interrupted] The response was interrupted. Please retry.'),
+		true,
+		'session-f20f452c（newapi-wending）中断措辞应命中',
+	);
+	assert.equal(hit('Upstream response stream was interrupted'), true, 'session-d8d2815b（agentied）应命中');
+	// 不带 "stream" 字样的变体：只有「response … interrupted」那一条能接住，避免这条正则
+	// 被前一条完全代劳（代劳了就等于没写，也没法用变红来验证它）。
+	assert.equal(hit('Upstream response was interrupted before completion'), true, '只说 response 时也要命中');
+	assert.equal(hit('Upstream HTTP/2 stream failed'), true, 'session-cd49e28d（http/2 流断）应命中');
+	assert.equal(
+		hit('model returned malformed tool_call output; please retry'),
+		true,
+		'session-e3917f9f（agentied）同因不同码，应命中',
+	);
+	assert.equal(
+		hit('[code=upstream_error] The request could not be completed.'),
+		true,
+		'session-87523682（opendisign）上游不给话时也应命中',
+	);
+
 	// 不能让出去的：确定性的终态错误
 	assert.equal(hit('404: {"message":"Invalid URL (GET /v1/chat/completions)"}', 'INVALID_REQUEST'), false, '配错 URL 不能重试');
 	assert.equal(
@@ -128,11 +152,77 @@ const J = (value) => JSON.stringify(value);
 	assert.equal(hit('502: {"message":"Upstream request failed","type":"upstream_error"}', 'SERVER'), false);
 	assert.equal(hit('504 <html><head><title>504 Gateway Time-out</title>'), false);
 
+	// 同为「流断了」但上游已经归好码的措辞：那是 dsh-llm-retry 的 TRANSPORT / TIMEOUT 预算，
+	// 本插件按文本再插一手就等于两次退避叠在一层里 —— 必须不命中。
+	assert.equal(hit('Stream ended without finish_reason', 'TRANSPORT'), false, 'TRANSPORT 措辞不得命中');
+	assert.equal(hit('Upstream stream terminated unexpectedly before completion', 'TRANSPORT'), false);
+	assert.equal(hit('Connection error.: read ECONNRESET', 'TRANSPORT'), false);
+	assert.equal(hit('pi-ai stream idle timeout after 300000ms', 'TIMEOUT'), false);
+	assert.equal(hit('Streaming response failed: [502] error code: 502', 'SERVER'), false);
+	assert.equal(
+		hit('403: {"type":"server_error","message":"Upstream request failed: An active subscription is required"}', 'AUTH'),
+		false,
+		'鉴权类措辞里也有 "Upstream ... failed"，不能命中',
+	);
+
 	// 拓展配置：加码、加词
 	const wide = resolveConfig({ retryCodes: ['PI_AI_ERROR'], extraPatterns: ['gateway busy'] });
 	assert.equal(shouldRetry({ code: 'PI_AI_ERROR', message: 'whatever' }, wide), true, '显式列码时按码命中');
 	assert.equal(shouldRetry({ code: 'PI_AI_ERROR', message: 'GATEWAY BUSY now' }, wide), true, '扩展词表不区分大小写');
 	assert.equal(shouldRetry({ code: 'INVALID_REQUEST', message: '404 nope' }, wide), false, '未列出的码 + 未命中文本仍放行');
+}
+
+// ── 二（续一）、归属守卫：上游已负责的码不许再按文本插一手 ──────────────────
+{
+	const settings = resolveConfig();
+	// dsh-llm-retry 的默认码表（`@deepseek-ai/dsh-llm/lib` 的 DEFAULT_RETRYABLE_CODES）
+	const stdPolicy = { mode: 'normal', retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] };
+
+	// 反例来自台账 pid 96162 的两行 `SERVER` `retry`：码是 SERVER（dsh-llm-retry 负责），
+	// 文本里有 overloaded（本插件词表），于是两层各退避一次、共同啃 provider 的 20 次预算。
+	const overloaded503 = '503: {"message":"system cpu overloaded (current: 93.8%, threshold: 90%)","type":"new_api_error","param":"","code":"system_cpu_overloaded"}';
+	assert.equal(shouldRetry({ code: 'SERVER', message: overloaded503 }, settings), true, '无 policy 信息时按文本命中（旧行为）');
+	assert.equal(
+		shouldRetry({ code: 'SERVER', message: overloaded503 }, settings, stdPolicy),
+		false,
+		'上游码表里有 SERVER ⇒ 必须让路，否则同一个失败被两层各退避一次',
+	);
+
+	// 让路只发生在「码归上游」时：PI_AI_ERROR 不在任何默认码表里，文本命中仍必须接住，
+	// 否则就退回到用户报的那个 bug（报错直接停了、一次都没重试）。
+	assert.equal(
+		shouldRetry({ code: 'PI_AI_ERROR', message: '[code=upstream_stream_interrupted] The response was interrupted. Please retry.' }, settings, stdPolicy),
+		true,
+		'PI_AI_ERROR 不在上游码表 ⇒ 让路守卫不得误伤流中断兜底',
+	);
+	assert.equal(
+		shouldRetry({ code: 'PI_AI_ERROR', message: '[code=upstream_error] The request could not be completed.' }, settings, stdPolicy),
+		true,
+	);
+
+	// 让路只对「文本判据」生效：显式点名是最强意图，使用方自己愿意背这个债。
+	assert.equal(
+		shouldRetry({ code: 'SERVER', message: overloaded503 }, resolveConfig({ retryCodes: ['SERVER'] }), stdPolicy),
+		true,
+		'显式列码盖过让路守卫',
+	);
+
+	// always 策略表示上游无条件重试任何失败 —— 更该让路。
+	assert.equal(shouldRetry({ code: 'PI_AI_ERROR', message: 'stream was interrupted' }, settings, { mode: 'always' }), false, 'always 策略一律让路');
+
+	// policy 缺失 / 形状不认识 ⇒ 当作「无人负责」，文本判据照旧生效（不能因为拿不到策略就放弃兜底）
+	assert.equal(shouldRetry({ code: 'SERVER', message: overloaded503 }, settings, undefined), true, '无 policy ⇒ 无人负责');
+	assert.equal(shouldRetry({ code: 'SERVER', message: overloaded503 }, settings, { mode: 'normal' }), true, 'policy 没写 retryableCodes ⇒ 无人负责');
+	assert.equal(shouldRetry({ code: 'SERVER', message: overloaded503 }, settings, { mode: 'normal', retryableCodes: [] }), true, '空码表 ⇒ 无人负责');
+
+	// 判据函数本身
+	assert.equal(upstreamHandlesCode(stdPolicy, 'SERVER'), true);
+	assert.equal(upstreamHandlesCode(stdPolicy, 'PI_AI_ERROR'), false);
+	assert.equal(upstreamHandlesCode(stdPolicy, ''), false, '空码不算归属');
+	assert.equal(upstreamHandlesCode({ mode: 'always' }, ''), true, 'always 不挑码');
+	assert.equal(upstreamHandlesCode(undefined, 'SERVER'), false);
+	assert.equal(upstreamHandlesCode({ mode: 'normal' }, 'SERVER'), false, '缺码表不算归属');
+	assert.equal(upstreamHandlesCode({ mode: 'never' }, 'SERVER'), false, '未知 mode 不算归属');
 }
 
 // ── 二（续）、按码命中：采样期坏掉的工具参数 JSON ────────────────────────────
@@ -270,6 +360,63 @@ const J = (value) => JSON.stringify(value);
 	aborted.abort();
 	out = await attempt({ ...base, step: 9, failure: concurrency, signal: aborted.signal });
 	assert.deepEqual(J(out), J({ decision: undefined, nextCalled: 1 }), 'signal 已 abort 时不得重试');
+
+	// 流中断走完整处理器：判据命中 → 真的排退避 → 返回 retry（不是只测纯函数）
+	// 这段文本就是用户报的那一例（session-f20f452c，provider newapi-wending）。
+	naps.length = 0;
+	out = await attempt({
+		...base,
+		step: 11,
+		provider: 'newapi-wending',
+		failure: {
+			code: 'PI_AI_ERROR',
+			message: '[code=upstream_stream_interrupted] The response was interrupted. Please retry.',
+		},
+	});
+	assert.deepEqual(J(out), J({ decision: { kind: 'retry' }, nextCalled: 0 }), '流中断必须真的触发一次退避重试');
+	assert.deepEqual(naps, [1000], '流中断走全局预算的首档退避');
+	// 同一步再失败一次仍应重试（预算是 2），第二次退避翻倍
+	naps.length = 0;
+	out = await attempt({
+		...base,
+		step: 11,
+		provider: 'newapi-wending',
+		failure: {
+			code: 'PI_AI_ERROR',
+			message: '[code=upstream_stream_interrupted] The response was interrupted. Please retry.',
+		},
+	});
+	assert.deepEqual(J(out), J({ decision: { kind: 'retry' }, nextCalled: 0 }), '流中断第二次仍 retry');
+	assert.deepEqual(naps, [2000], '第二次退避翻倍');
+
+	// 归属守卫走完整处理器：payload 带着 dsh-llm-retry 的策略时，
+	// `503 system cpu overloaded`（码 SERVER、文本 overloaded）必须原样放行、一次都不退避。
+	// 台账 pid 96162 有两行反证（本插件曾真的重试过它）。
+	naps.length = 0;
+	out = await attempt({
+		...base,
+		step: 12,
+		failure: {
+			code: 'SERVER',
+			message: '503: {"message":"system cpu overloaded (current: 93.8%, threshold: 90%)","type":"new_api_error"}',
+		},
+		retryPolicy: { mode: 'normal', retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] },
+	});
+	assert.deepEqual(J(out), J({ decision: undefined, nextCalled: 1 }), '上游归 SERVER ⇒ 本插件必须放行');
+	assert.deepEqual(naps, [], '放行时不得调度任何退避');
+
+	// 同一个失败但 payload 没带策略（老版本 / provider 没配）：文本判据仍要接住，不能两边都不管
+	naps.length = 0;
+	out = await attempt({
+		...base,
+		step: 13,
+		failure: {
+			code: 'SERVER',
+			message: '503: {"message":"system cpu overloaded (current: 93.8%, threshold: 90%)","type":"new_api_error"}',
+		},
+	});
+	assert.deepEqual(J(out), J({ decision: { kind: 'retry' }, nextCalled: 0 }), '无策略信息时仍按文本接住');
+	assert.deepEqual(naps, [1000]);
 }
 
 // ── 四（续）、等待期被 abort：把决策交回核心 ─────────────────────────────────
@@ -489,8 +636,8 @@ const J = (value) => JSON.stringify(value);
 	);
 	const handler = handlers.get('agent/request-error');
 	const malformed = { code: 'MALFORMED_RESPONSE', message: 'Unexpected non-whitespace character after JSON' };
-	const call = (failure, position = { turn: 3, step: 2 }) =>
-		handler({ ...position, provider: 'opendisign', failure, signal: new AbortController().signal }, async () => undefined);
+	const call = (failure, position = { turn: 3, step: 2 }, retryPolicy) =>
+		handler({ ...position, provider: 'opendisign', failure, retryPolicy, signal: new AbortController().signal }, async () => undefined);
 
 	// 预算 4 次全部重试 → 4 条 retry + 1 条 budget-exhausted；随后非命中码留 passed-through
 	for (let i = 0; i < 4; i += 1) await call(malformed);
@@ -521,6 +668,17 @@ const J = (value) => JSON.stringify(value);
 		assert.ok(!Number.isNaN(Date.parse(row.at)), 'at 应是合法 ISO 时间');
 	}
 	assert.equal(rows[4].budget, 4, '预算耗尽那行要写明预算，才能区分「没进钩子」与「用满预算」');
+
+	// 让路守卫也要留下痕迹：否则事后看台账只见到 passed-through，
+	// 分不清「判据没认出来」和「上游已经接手、本插件主动让路」。
+	await call({ code: 'SERVER', message: '503: {"message":"system cpu overloaded","type":"new_api_error"}' }, { turn: 4, step: 1 }, {
+		mode: 'normal',
+		retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+	});
+	const guarded = readFileSync(decisionFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+	assert.equal(guarded.outcome, 'passed-through');
+	assert.equal(guarded.upstream, true, '让路那行要写明 upstream:true');
+	assert.equal(guarded.code, 'SERVER');
 
 	// 台账写不进去不能反过来搞挂插件：选一个目录路径当文件
 	const brokenHandlers = new Map();
@@ -1206,5 +1364,6 @@ const J = (value) => JSON.stringify(value);
 // ── 九、导出面 ───────────────────────────────────────────────────────────────
 assert.equal(name, 'llm-retry-guard');
 assert.equal(typeof apply, 'function');
+assert.equal(typeof upstreamHandlesCode, 'function', '归属守卫是可复用纯函数，要能单独导出');
 
 console.log('probe: llm-retry-guard 全部通过');
