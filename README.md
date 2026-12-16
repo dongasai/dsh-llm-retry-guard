@@ -73,7 +73,7 @@ dsh 内置的 `@deepseek-ai/dsh-llm-retry` 只按**失败码**重试它认识的
 
 ### 1. 装插件
 
-本包 `private: true`、**没有 registry 装法**（不能写 `dsh plugin add <包名>`）。
+本包尚未发布到 npm，**没有 registry 装法**（不能写 `dsh plugin add <包名>`）。
 只想用 → 方式一或方式二；边改边用 → 方式三。
 
 #### 方式一：Web 界面（推荐）
@@ -653,7 +653,7 @@ replay: 全部通过（修补 207/207，已知未修 14 个按设计放行）
 
 ## 仓库
 
-<https://github.com/dongasai/dsh-llm-retry-guard>（MIT，`private: true`，未发 npm）
+<https://github.com/dongasai/dsh-llm-retry-guard>（MIT，未发 npm）
 
 ```bash
 git clone https://github.com/dongasai/dsh-llm-retry-guard.git

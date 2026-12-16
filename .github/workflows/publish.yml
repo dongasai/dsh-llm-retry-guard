@@ -1,0 +1,73 @@
+name: publish
+
+# 推版本 tag 时发布 npm 并创建 GitHub Release（Trusted Publishing / OIDC，无需 NPM_TOKEN）。
+# npm 上还没有该包；首次使用前先在 npmjs.com 上手动发布一次，再登记 Trusted Publisher。
+# 等价命令（由维护者执行）：
+#   npm trust github @dongasai/dsh-llm-retry-guard --file publish.yml --repo dongasai/dsh-llm-retry-guard --allow-publish
+# 之后每个 release：改版本 → commit → 打同名版本 tag → push。
+on:
+  push:
+    tags:
+      - '[0-9]*'
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Tag must match package.json version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          short="${version%.0}"
+          case "${GITHUB_REF_NAME}" in
+            "$version"|"v$version"|"$short"|"v$short") ;;
+            *)
+              echo "tag ${GITHUB_REF_NAME} does not match package.json version ${version}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Run tests
+        run: |
+          node --check index.js
+          node probe/probe.mjs
+
+      - name: Check if version is already published
+        id: published
+        run: |
+          NAME=$(node -p 'require("./package.json").name')
+          VERSION=$(node -p 'require("./package.json").version')
+          if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm
+        if: steps.published.outputs.already != 'true'
+        run: npm publish --provenance --access public --registry https://registry.npmjs.org/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "release ${GITHUB_REF_NAME} already exists; skipping"
+            exit 0
+          fi
+          FLAGS=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes --title "${GITHUB_REF_NAME}" "${FLAGS[@]}"
