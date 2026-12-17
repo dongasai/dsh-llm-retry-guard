@@ -1,6 +1,6 @@
 {
   "name": "@dongasai/dsh-llm-retry-guard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -52,6 +52,6 @@
     "registry": "https://registry.npmjs.org/"
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.2 <=0.3.0-rc.2"
+    "dsh": "^0.3.0-rc.2"
   }
 }

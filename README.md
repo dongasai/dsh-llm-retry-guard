@@ -95,7 +95,7 @@ dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard
 # 或
 dsh plugin --profile web add git+https://github.com/dongasai/dsh-llm-retry-guard.git
 # 钉版本（锁到某个发布标签；不带 # 则跟 main 走，每次装到的都可能是新代码）
-dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard#v0.5.0
+dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard#v0.6.0
 ```
 
 装进来的是**副本**：之后改本仓库代码不影响已装的副本（想边改边用走方式三）。
@@ -118,8 +118,8 @@ dsh plugin --profile web add link:<本仓库绝对路径>
 2. 只加依赖不入 `dsh.profile.bundles` = 装了不挂载。
 3. git spec 必须带 `github:` 或 `git+`（`git@github.com:…` 这种 scp 写法会被 pnpm
    当路径，装成指向不存在目录的 `link:` 死链）。
-4. 钉版本的 tag 必须真实存在：本仓库当前最新 tag 是 `v0.5.0`，对应 `package.json` 的
-   `0.5.0`；不带 `#` 就跟 `main` 走。tag 名不存在（例如把 `v0.5.0` 写成 `0.2`）必然装不上。
+4. 钉版本的 tag 必须真实存在：本仓库当前最新 tag 是 `v0.6.0`，对应 `package.json` 的
+   `0.6.0`；不带 `#` 就跟 `main` 走。tag 名不存在（例如把 `v0.5.0` 写成 `0.2`）必然装不上。
 
 #### 装完确认
 
@@ -403,7 +403,7 @@ grep '"outcome":"salvaged"' ~/.dsh/storages/llm-retry-guard.decisions.jsonl | ta
 | 等太久 | `maxRetries` 与 `maxDelayMs` 组合太大 | 文本路 5 次最多约 111.6s；按需调小 `maxRetries` 或 `maxDelayMs` |
 | 明明 `rate limit` 却没进本插件 | 正常：那是 `dsh-llm-retry` 的活（默认 `retryableCodes` 含 `RATE_LIMIT`） | 看它的 `retryPolicy.retryableCodes` 与 `maxRetries` |
 | `dsh plugin add link:…` 报 `a local path must be absolute` | 填了相对路径 | 换绝对路径 |
-| git 装法钉的 tag 不存在 | tag 名拼错，或该版本还没打 | `git ls-remote --tags origin` 列出真实 tag；本仓库当前是 `v0.5.0` |
+| git 装法钉的 tag 不存在 | tag 名拼错，或该版本还没打 | `git ls-remote --tags origin` 列出真实 tag；本仓库当前是 `v0.6.0` |
 | 心跳 `pid` 不是当前 dsh | 多个 dsh 实例写同一个心跳路径 | 每个 profile 用各自的 `mountFile` |
 | `--dump-config` 报 `EROFS` | 该 profile 目录不可写（它会写 `package.json.lock`） | 换有写权限的机器/用户，或用侧栏插件页看状态 |
 
