@@ -1059,8 +1059,18 @@ export function apply(ctx, config = {}, internals = {}) {
 
 	ctx.on('agent/request-error', (payload, next) => recover(payload, next));
 
+	// DSH 0.4.0-rc.1 把失败请求的 waterfall 改名为 `agent/request-finish`，并把
+	// failure 放进 `reason.failure`、provider 放进 `config.provider`；成功请求也会走这个
+	// 事件。两个事件都挂以兼容 0.3.x 与 0.4.x：非错误/中止的结束必须原样 next()，
+	// 否则会无条件重发请求。
+	ctx.on('agent/request-finish', (payload, next) => {
+		const reason = payload?.reason;
+		if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return next();
+		return recover({ ...payload, provider: payload?.config?.provider, failure: reason.failure }, next);
+	});
+
 	// 就地修补：挂在 `llm/stream` 上，比重试更内层 —— 修好了就根本不会走到
-	// `agent/request-error`。turn/step 在这一层拿不到（那是 `agent/pre-step` 的
+	// `agent/request-error`（0.4.0 起为 `agent/request-finish`）。turn/step 在这一层拿不到（那是 `agent/pre-step` 的
 	// payload），所以台账行里只记 provider/model/tool，靠时间戳对齐 journal。
 	if (settings.salvage) {
 		ctx.on('llm/stream', (options, next) => salvageStream(next(), options, (detail) => {

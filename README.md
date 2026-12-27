@@ -22,7 +22,7 @@ dsh 内置的 `@deepseek-ai/dsh-llm-retry` 只按**失败码**重试它认识的
 | 层 | 挂在哪 | 什么时候动手 | 做什么 |
 | --- | --- | --- | --- |
 | 就地修补 | `llm/stream` | 参数坏、且**修得回来** | 补一个 `block-end` 把这次工具调用救活，不等待 |
-| 兜底重试 | `agent/request-error` | 上面没修（或别的瞬态失败） | 退避后重跑本步，不改请求体 |
+| 兜底重试 | `agent/request-error`（0.4.0 起为 `agent/request-finish`） | 上面没修（或别的瞬态失败） | 退避后重跑本步，不改请求体 |
 
 关键事实：修补对真实坏缓冲的覆盖率是 **207/221**，而重试对 `MALFORMED_RESPONSE`
 的实测治愈率是 **0/41**（见[数据基线](#数据基线)）。所以主力是修补，重试只是后备。
@@ -30,7 +30,9 @@ dsh 内置的 `@deepseek-ai/dsh-llm-retry` 只按**失败码**重试它认识的
 **为什么不改 `node_modules` 里的分类器**：dsh 跑在 `~/.npm/_npx/<hash>/` 下，
 改那里的文件会在换版本时随目录一起废掉；本插件住在 profile 里，升级不动它。
 两条接缝（`agent/request-error`、`llm/stream`）都是公开扩展点，插件不碰网络凭据、
-不改写请求体。
+不改写请求体。DSH 0.4.0-rc.1 起失败请求事件改名为 `agent/request-finish`
+（失败放在 `reason.failure`，provider 在 `config.provider`，成功请求也会走该事件）；
+本插件同时监听两个事件，以兼容 0.3.x 与 0.4.x。
 
 | 文档 | 只写 | 不写 |
 | --- | --- | --- |
@@ -95,7 +97,7 @@ dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard
 # 或
 dsh plugin --profile web add git+https://github.com/dongasai/dsh-llm-retry-guard.git
 # 钉版本（锁到某个发布标签；不带 # 则跟 main 走，每次装到的都可能是新代码）
-dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard#v0.6.0
+dsh plugin --profile web add github:dongasai/dsh-llm-retry-guard#v0.7.0
 ```
 
 装进来的是**副本**：之后改本仓库代码不影响已装的副本（想边改边用走方式三）。
@@ -118,8 +120,8 @@ dsh plugin --profile web add link:<本仓库绝对路径>
 2. 只加依赖不入 `dsh.profile.bundles` = 装了不挂载。
 3. git spec 必须带 `github:` 或 `git+`（`git@github.com:…` 这种 scp 写法会被 pnpm
    当路径，装成指向不存在目录的 `link:` 死链）。
-4. 钉版本的 tag 必须真实存在：本仓库当前最新 tag 是 `v0.6.0`，对应 `package.json` 的
-   `0.6.0`；不带 `#` 就跟 `main` 走。tag 名不存在（例如把 `v0.5.0` 写成 `0.2`）必然装不上。
+4. 钉版本的 tag 必须真实存在：本仓库当前最新 tag 是 `v0.7.0`，对应 `package.json` 的
+   `0.7.0`；不带 `#` 就跟 `main` 走。tag 名不存在（例如把 `v0.5.0` 写成 `0.2`）必然装不上。
 
 #### 装完确认
 
@@ -283,7 +285,7 @@ grep '"outcome":"salvaged"' ~/.dsh/storages/llm-retry-guard.decisions.jsonl | ta
 
 本插件不开路由、不暴露任何端点。它的「协议」是两条接缝的报文形状。
 
-### 接缝一：`agent/request-error`（waterfall）
+### 接缝一：`agent/request-error`（0.4.0 起为 `agent/request-finish`，waterfall）
 
 请求 payload（只读，由 `dsh-agent-loop` 派发）：
 
@@ -403,7 +405,7 @@ grep '"outcome":"salvaged"' ~/.dsh/storages/llm-retry-guard.decisions.jsonl | ta
 | 等太久 | `maxRetries` 与 `maxDelayMs` 组合太大 | 文本路 5 次最多约 111.6s；按需调小 `maxRetries` 或 `maxDelayMs` |
 | 明明 `rate limit` 却没进本插件 | 正常：那是 `dsh-llm-retry` 的活（默认 `retryableCodes` 含 `RATE_LIMIT`） | 看它的 `retryPolicy.retryableCodes` 与 `maxRetries` |
 | `dsh plugin add link:…` 报 `a local path must be absolute` | 填了相对路径 | 换绝对路径 |
-| git 装法钉的 tag 不存在 | tag 名拼错，或该版本还没打 | `git ls-remote --tags origin` 列出真实 tag；本仓库当前是 `v0.6.0` |
+| git 装法钉的 tag 不存在 | tag 名拼错，或该版本还没打 | `git ls-remote --tags origin` 列出真实 tag；本仓库当前是 `v0.7.0` |
 | 心跳 `pid` 不是当前 dsh | 多个 dsh 实例写同一个心跳路径 | 每个 profile 用各自的 `mountFile` |
 | `--dump-config` 报 `EROFS` | 该 profile 目录不可写（它会写 `package.json.lock`） | 换有写权限的机器/用户，或用侧栏插件页看状态 |
 

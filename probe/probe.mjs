@@ -1361,6 +1361,41 @@ const J = (value) => JSON.stringify(value);
 	rmSync(dir, { recursive: true, force: true });
 }
 
+// ── 八（续）、0.4.0 的 agent/request-finish ─────────────────────────────────
+{
+	const handlers = new Map();
+	const naps = [];
+	apply(
+		{ logger: { warn: () => {} }, on: (type, handler) => handlers.set(type, handler), effect: () => {} },
+		{ maxRetries: 1, initialDelayMs: 1000, maxDelayMs: 2000, jitterRatio: 0 },
+		{ random: () => 0.5, sleep: async (delayMs) => { naps.push(delayMs); return true; } },
+	);
+	assert.ok(handlers.has('agent/request-finish'), '0.4.0 的失败请求事件也必须挂上');
+	const finish = handlers.get('agent/request-finish');
+	let nextCalled = 0;
+	let out = await finish(
+		{ turn: 1, step: 3, config: { provider: 'agentied' }, reason: { kind: 'stop' }, signal: new AbortController().signal },
+		async () => {
+			nextCalled += 1;
+			return undefined;
+		},
+	);
+	assert.equal(out, undefined, '成功结束的请求必须原样放行');
+	assert.equal(nextCalled, 1);
+	assert.deepEqual(naps, [], '成功结束不得触发重试');
+	nextCalled = 0;
+	out = await finish(
+		{ turn: 1, step: 3, config: { provider: 'agentied' }, reason: { kind: 'error', failure: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded for user, please retry later' } }, signal: new AbortController().signal },
+		async () => {
+			nextCalled += 1;
+			return undefined;
+		},
+	);
+	assert.deepEqual(J(out), J({ kind: 'retry' }), '失败请求应按 reason.failure 进入重试');
+	assert.equal(nextCalled, 0);
+	assert.deepEqual(naps, [1000], '重试仍走原有退避');
+}
+
 // ── 九、导出面 ───────────────────────────────────────────────────────────────
 assert.equal(name, 'llm-retry-guard');
 assert.equal(typeof apply, 'function');
